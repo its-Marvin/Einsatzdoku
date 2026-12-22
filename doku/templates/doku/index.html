@@ -1,92 +1,65 @@
 {% extends "doku/base_generic.html" %}
+{% load static %}
+
+{% block scripts %}<script type="module" src="{% static 'doku/uebersicht.js' %}"></script>{% endblock %}
+{% block status %}{% include "doku/_status.html" %}{% endblock %}
 
 {% block content %}
-
 	<div class="Modul linkesModul">
 		{% if first_run %}
-		<h2>Ersten Benutzer anlegen</h2>
-		<div class="minimize-button active">-</div>
-		<div class="minimize-this" style="display:block;">
-			<div class="spacer"></div>
+		<details class="Abschnitt" open>
+			<summary><h2>Ersten Benutzer anlegen</h2></summary>
 			<div class="Formular">
-				<form name="neuer_Benutzer"
-					  action="{% url 'doku:neuerBenutzer' %}"
-					  method="post" autocomplete="off">
+				<form name="neuer_Benutzer" action="{% url 'doku:neuerBenutzer' %}" method="post">
 					{% csrf_token %}
-					<input hidden class="do-not-show" autocomplete="false">
-					<input name="username" placeholder="Benutzername (z.B. Vorname)" required>
-					<input type="password" name="password" placeholder="Passwort" required>
+					<input name="username" aria-label="Benutzername" placeholder="Benutzername (z.B. Vorname)" maxlength="150" autocomplete="username" autocapitalize="none" required>
+					<input type="password" name="password" aria-label="Passwort" placeholder="Passwort" autocomplete="new-password" required>
 					<input type="submit" value="Erstellen">
 				</form>
+			</div>
+		</details>
 		{% endif %}
 		{% if autor %}
-		<h2>Neuer Einsatz</h2>
-		<div class="minimize-button active">-</div>
-		<div class="minimize-this" style="display:block;">
-			<div class="spacer"></div>
+		<details class="Abschnitt" open>
+			<summary><h2>{% if training %}Neues Training{% else %}Neuer Einsatz{% endif %}</h2></summary>
 			<div class="Formular">
 				<form name="neuer_Einsatz"
 					  action="{% if training %}{% url 'doku:neuesTraining' %}{% else %}{% url 'doku:neuerEinsatz' %}{% endif %}"
-					  method="post" autocomplete="off">
+					  method="post" autocomplete="off" class="js-live-form"
+					  data-unklar="Es ist unklar, ob der Einsatz angelegt wurde. Bitte zuerst in der Übersicht nachsehen.">
 					{% csrf_token %}
-					<input hidden class="do-not-show" autocomplete="false">
-					<select class="Ort" name="Ort" required>
-							<option value="" disabled selected>Ort</option>
-						{% for Ort in alle_Orte %}
-							<option value="{{ Ort.Kurzname }}">{{ Ort.Langname }}</option>
+					{% include "doku/_ortauswahl.html" %}
+					<input name="Adresse" aria-label="Straße oder Objekt" placeholder="Straße oder Objekt" maxlength="200">
+					<select name="Stichwort" aria-label="Alarmstichwort" required>
+						<option value="" disabled selected>Alarmstichwort</option>
+						{% for Stichwort in alle_Stichworte %}
+							<option value="{{ Stichwort.Kurzname }}">{{ Stichwort.Kurzname }} - {{ Stichwort.Langname }}</option>
 						{% endfor %}
 					</select>
-					<input hidden class="Freitext" name="Freitext" placeholder="Freitext Ort">
-					<input name="Adresse" placeholder="Straße oder Objekt" maxlength="30" size="30"/>
-					<select name="Stichwort" required>
-							<option value="" disabled selected>Alarmstichwort</option>
-						{% for Stichwort in alle_Stichworte %}
-							<option value="{{ Stichwort.Kurzname }}">
-								{{ Stichwort.Kurzname }} - {{ Stichwort.Langname }}
-							</option>
-						{% endfor %}
-					</select><br />
 					<input type="submit" value="Hinzufügen">
 				</form>
-				<script>
-					$(".Freitext").hide();
-					$(".Ort").change(function() {
-						if($(".Ort option:selected").text() == "Freitext") {
-							$(".Freitext").show();
-						} else {
-							$(".Freitext").hide();
-						}
-					});
-				</script>
+				{% if not alle_Stichworte %}
+					<p class="Hinweis">Es sind noch keine Alarmstichworte angelegt.
+					{% if autor.is_staff %}<a href="{% url 'admin:index' %}">Jetzt in der Administration pflegen</a>{% else %}Bitte an die Administration wenden.{% endif %}</p>
+				{% endif %}
 			</div>
-		</div>
+		</details>
+		{% elif not first_run %}
+		<p class="Hinweis">Zum Anlegen und Bearbeiten von Einsätzen bitte <a href="{% url 'doku:login' %}?next={{ request.path|urlencode }}">anmelden</a>.</p>
 		{% endif %}
 	</div>
-	{% if alle_Einsaetze %}
-	<div class="Modul mittleresModul">
-		<h2>aktive Einsätze</h2>
-		<div class="minimize-button active">-</div>
-		<div class="minimize-this" style="display:block;">
-			<div class="spacer"></div>
-            <div class="einsatzliste offene-einsaetze"></div>
-		</div>
+	<div class="Modul mittleresModul" id="uebersicht"
+		 data-liste-url="{% url 'doku:einsatzListe' %}?training={% if training %}1{% else %}0{% endif %}"
+		 data-archiv-url="{% url 'doku:einsatzArchiv' 0 %}?training={% if training %}1{% else %}0{% endif %}">
+		<details class="Abschnitt" open>
+			<summary><h2>{% if training %}aktive Trainings{% else %}aktive Einsätze{% endif %}</h2></summary>
+			<ul id="aktive-einsaetze" class="Einsatzliste"></ul>
+			<p id="aktive-leer" class="Hinweis">Einsätze werden geladen …</p>
+		</details>
 	</div>
 	<div class="Modul rechtesModul">
-		<h2>beendete Einsätze</h2>
-		&nbsp;<br />&nbsp;<br />
-		{% for jahr in jahre %}
-			<h2>{{ jahr }}</h2>
-			{% if forloop.first	%}
-				<div class="minimize-button">-</div>
-				<div class="minimize-this" style="display:block;">&nbsp;
-			{% else %}
-				<div class="minimize-button">+</div>
-				<div class="minimize-this" style="display:none;">
-			{% endif %}
-				<div class="spacer"></div>
-                <div class="einsatzliste {{ jahr }}"></div>
-			</div>
-		{% endfor %}
+		<h2 class="Titelzeile">{% if training %}beendete Trainings{% else %}beendete Einsätze{% endif %}</h2>
+		<div id="archiv"></div>
+		<p id="archiv-leer" class="Hinweis" hidden>Noch keine beendeten Einsätze.</p>
 	</div>
-	{% endif %}
 {% endblock %}

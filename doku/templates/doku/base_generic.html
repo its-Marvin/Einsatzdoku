@@ -1,115 +1,88 @@
-{% load static %}
-{% load statik %}
-<html>
+{% load static %}<!DOCTYPE html>
+<html lang="de" data-modus="{% if autor and autor.profile.nightmode == False %}tag{% else %}nacht{% endif %}">
 <head>
 	<meta charset="UTF-8">
-	<meta  name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>{{ einstellungen.Name }}</title>
-	<link rel="shortcut icon" href="{%  static 'doku/favicon.ico' %}">
-	<link rel="stylesheet" href="{%  static 'doku/bootstrap.min.css' %}">
-  	<script src="{%  static 'doku/jquery.min.js' %}"></script>
-
-  	<script src="{%  static 'doku/bootstrap.min.js' %}"></script>
-	<script src="{%  static 'doku/popper.min.js' %}"></script>
-	<link rel="stylesheet" media="screen" type="text/css" href="{% static_v 'doku/style.css' %}">
-	<link rel="stylesheet" media="print" type="text/css" href="{% static_v 'doku/print.css' %}">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>{% block title %}{% if training %}Trainingsmodus{% else %}{{ einstellungen.Name|default:"Einsatzdokumentation" }}{% endif %}{% endblock %}</title>
+	<link rel="icon" href="{% static 'doku/favicon.ico' %}">
+	<link rel="stylesheet" href="{% static 'doku/style.css' %}">
+	<link rel="stylesheet" media="print" href="{% static 'doku/print.css' %}">
+	<script type="module" src="{% static 'doku/basis.js' %}"></script>
+	{% block scripts %}{% endblock %}
 </head>
-<body{% if einsatz %} data-einsatz-id="{{ einsatz.Nummer }}"{% endif %}>
-	{% csrf_token %}
-	<!-- Menu -->
-	<div class="topmenu{% if training %} Training{% endif %}">
-	<!-- Userinfo -->
+<body{% if einsatz %} data-einsatz-id="{{ einsatz.Nummer }}"{% endif %}{% if autor %} data-angemeldet{% endif %}>
+	<a class="Sprunglink" href="#inhalt">Zum Inhalt springen</a>
+	<header class="topmenu{% if training %} Training{% endif %}">
 		<div class="header linkesModul">
-			<div class="dropdown">
-				<a href="{% if training %}{% url 'doku:index_training' %}{% else %}{% url 'doku:index' %}{% endif %}">
-					<div class="dropbtn">Einsatzübersicht</div>
-				</a>
-				<div class="dropdown-content">
-					{% for einsatz in aktive_Einsaetze %}
-						<a href="{% url 'doku:einsatz' einsatz.Nummer %}">
-							#{{ einsatz.Nummer }} - {{ einsatz.Stichwort.Kurzname }}
-							{% if einsatz.OrtFrei %}
-								{{ einsatz.OrtFrei }}
-							{% else %}
-								{{ einsatz.Ort.Langname }}
-							{% endif %}
+			<nav class="dropdown" aria-label="Einsätze">
+				<div class="dropzeile">
+					<a class="dropbtn" href="{% if training %}{% url 'doku:index_training' %}{% else %}{% url 'doku:index' %}{% endif %}">Einsatzübersicht</a>
+					{% if aktive_Einsaetze %}
+					<button type="button" class="dropbtn droppfeil" data-menue="menue-einsaetze"
+							aria-expanded="false" aria-controls="menue-einsaetze"
+							aria-label="Aktive Einsätze anzeigen"><span aria-hidden="true">▾</span></button>
+					{% endif %}
+				</div>
+				{% if aktive_Einsaetze %}
+				<div class="dropdown-content" id="menue-einsaetze">
+					{% for aktiver in aktive_Einsaetze %}
+						<a href="{% url 'doku:einsatz' aktiver.Nummer %}"{% if aktiver.Nummer == einsatz.Nummer %} aria-current="page"{% endif %}>
+							#{{ aktiver.Nummer }} - {{ aktiver.Stichwort.Kurzname }}
+							{% if aktiver.OrtFrei %}{{ aktiver.OrtFrei }}{% else %}{{ aktiver.Ort.Langname }}{% endif %}
 						</a>
 					{% endfor %}
 				</div>
-			</div>
+				{% endif %}
+			</nav>
 		</div>
 
 		<div class="header mittleresModul Titel">
-			<img class="logo-rechts" src="{% static 'doku/logo-feuerwehr.png' %}">
-			<img class="logo-links" src="{% static 'doku/logo.png' %}">
-			<h1 id="titel">{% if training %}Trainingsmodus{% else %}{{ einstellungen.Name }}{% endif %}</h1>
+			<img class="logo-links" src="{% static 'doku/logo.png' %}" alt="">
+			<div class="Titeltext">
+				<h1 id="titel">{% if training %}Trainingsmodus{% else %}{{ einstellungen.Name|default:"Einsatzdokumentation" }}{% endif %}</h1>
+			</div>
+			<img class="logo-rechts" src="{% static 'doku/logo-feuerwehr.png' %}" alt="">
 		</div>
 
 		<div class="header rechtesModul">
 		{% if autor %}
-			<div class="dropdown">
-				<div class="dropbtn"><b>Angemeldet: </b>{{ autor.first_name }}</div>
-				<div class="dropdown-content">
-					<form action="{% url 'doku:logout' %}" method="post" class="logout-form">
+			<nav class="dropdown" aria-label="Benutzermenü">
+				<button type="button" class="dropbtn" data-menue="menue-benutzer"
+						aria-expanded="false" aria-controls="menue-benutzer"><b>Angemeldet:</b> {{ autor_name }} <span aria-hidden="true">▾</span></button>
+				<div class="dropdown-content" id="menue-benutzer">
+					{% if einsatz %}
+						<a href="{% url 'doku:einsatzPDFExport' einsatz.Nummer %}">PDF exportieren</a>
+					{% endif %}
+					<a href="{% if training %}{% url 'doku:index' %}{% else %}{% url 'doku:index_training' %}{% endif %}">
+						{% if training %}Einsatzmodus{% else %}Trainingsmodus{% endif %}
+					</a>
+					<form action="{% url 'doku:toggleNightmode' %}" method="post" class="Menueformular">
+						{% csrf_token %}
+						<button type="submit">{% if autor.profile.nightmode == False %}Nachtmodus{% else %}Tagmodus{% endif %}</button>
+					</form>
+					<a href="{% url 'doku:password_change' %}">Passwort ändern</a>
+					{% if autor.is_staff %}<a target="_blank" rel="noopener" href="{% url 'admin:index' %}">Administration</a>{% endif %}
+					<form action="{% url 'doku:logout' %}" method="post" class="Menueformular">
 						{% csrf_token %}
 						<input type="hidden" name="next" value="{{ request.path }}">
 						<button type="submit">Abmelden</button>
 					</form>
-					{% if einsatz %}
-						<a href="{% url 'doku:einsatzPDFExport' einsatz.Nummer %}">PDF exportieren</a>
-					{% endif %}
-					<a href="{% url 'doku:toggleNightmode' %}" class="nightmode">Tagmodus</a>
-					<a href="{% if training %}{% url 'doku:index' %}{% else %}{% url 'doku:index_training' %}{% endif %}">
-						{% if training %}Einsatzmodus{% else %}Trainingsmodus{% endif %}
-					</a>
-					{% if request.user.is_staff %}<a target="_blank" href="/admin">Administration</a>{% endif %}
 				</div>
-			</div>
+			</nav>
 		{% else %}
-			<div class="dropdown">
-				<div class="dropbtn">Nicht angemeldet</div>
-				<div class="dropdown-content">
-					<a href="/Benutzer/login?next={{ request.path }}">Anmelden</a>
-				</div>
-			</div>
+			<a class="dropbtn" href="{% url 'doku:login' %}?next={{ request.path|urlencode }}">Anmelden</a>
 		{% endif %}
+		{% block status %}{% endblock %}
 		</div>
-	</div>
-	<div class="content">
+	</header>
+	<main class="content" id="inhalt" tabindex="-1">
+	{% if error %}
+		<p class="Hinweis Fehler" role="alert">{{ error }}</p>
+	{% endif %}
 	{% block content %}
 	{% endblock %}
-	</div>
-	<!-- Custom scripts -->
-    <script type="text/javascript" src="{% static_v 'doku/scripts.js' %}"></script>
-    <!-- React basics-->
-    <script type="text/javascript" src="{% static 'doku/react.production.min.js' %}"></script>
-    <script type="text/javascript" src="{% static 'doku/react-dom.production.min.js' %}"></script>
-    <!--<script src="https://unpkg.com/react@17/umd/react.development.js" crossorigin></script>
-    <script src="https://unpkg.com/react-dom@17/umd/react-dom.development.js" crossorigin></script>-->
-    <!-- React components -->
-    <script type="module" src="{% static_v 'doku/component-einsatz.js' %}"></script>
-    <script type="module" src="{% static_v 'doku/component-meldung.js' %}"></script>
-    {% if einsatz %}
-        <!-- Live-Synchronisation des gesamten Einsatzzustands -->
-        <script type="module" src="{% static_v 'doku/einsatz-live.js' %}"></script>
-    {% endif %}
-	{% if autor and not autor.profile.nightmode %}
-		<script>
-			$(".nightmode").html("Nachtmodus");
-			document.documentElement.style.setProperty('--main-bg-color', '#fff');
-			document.documentElement.style.setProperty('--sec-bg-color', '#fff');
-			document.documentElement.style.setProperty('--element-color', '#ddd');
-			document.documentElement.style.setProperty('--text-element-color', '#ddd');
-			document.documentElement.style.setProperty('--highlight-color', '#700');
-			document.documentElement.style.setProperty('--text-color', '#000');
-			document.documentElement.style.setProperty('--text-inverse-color', '#000');
-		</script>
-	{% endif %}
-	{% if error %}
-	<script>
-		alert("{{ error }}");
-		location.href=window.location.href;
-	</script>
-	{% endif %}
+	</main>
+	<!-- Rückmeldungen, wird von toast.js befüllt -->
+	<div id="toasts" class="do-not-print" role="region" aria-label="Rückmeldungen" aria-live="polite"></div>
 </body>
 </html>

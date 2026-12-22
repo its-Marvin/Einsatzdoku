@@ -1,233 +1,91 @@
 {% extends "doku/base_generic.html" %}
 {% load static %}
-{% load statik %}
+
+{% block title %}ÖEL - {% include "doku/_titel.html" %}{% endblock %}
+{% block scripts %}<script type="module" src="{% static 'doku/oel-live.js' %}"></script>{% endblock %}
+{% block status %}{% include "doku/_status.html" %}{% endblock %}
 
 {% block content %}
-{% if einsatz %}
-<script>
-		document.title = `Einsatzdokumentation - #{% if einsatz.extNummer %}
-		{{ einsatz.extNummer }}{% else %}{{einsatz.Nummer}}{% endif %} {{ einsatz.Stichwort.Kurzname }}
-		{% if einsatz.OrtFrei %}{{ einsatz.OrtFrei }}{% else %}{{ einsatz.Ort.Langname }}{% endif %}`;
-
-</script>
+{# Die mit data-oel-bereich markierten Bereiche tauscht oel-live.js bei Änderungen einzeln aus #}
 <div class="Modul linkesModul">
-    <h2>Einheiten</h2>
-    <div class="minimize-button active">-</div>
-    <div class="minimize-this" style="display:block;">
-        <div class="spacer"></div>
-        {% if einheiten %}
-        <ul id="Einheitenliste">
-            {% for Einheit in einheiten %}
-            <li class="Einheit">
-                <div class="floating-button do-not-print">{{ Einheit.getAnzahlEinsatzstellen }}</div>{{ Einheit }}
-            </li>
-            {% endfor %}
-        </ul>
-        {% endif %}
-        {% if autor %}
-        <div class="Formular">
-            <form name="neue_Einheit" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
-                {% csrf_token %}
-                <input hidden class="do-not-show" autocomplete="false">
-                <input id="EinheitName" name="Name" placeholder="Name der Einheit" required/>
-                <input type="submit" class="check" value="Einheit anlegen">
-            </form>
-        </div>
-        {% endif %}
-    </div>
+	<div class="Toolbox do-not-print"><a href="{% url 'doku:einsatz' einsatz.Nummer %}">Zurück zum Einsatz</a></div>
+	{% if einsatz.Ende %}
+	<p class="Hinweis">Der Einsatz ist beendet, die Übersicht kann nur noch gelesen werden.</p>
+	{% endif %}
+	<details class="Abschnitt" open>
+		<summary><h2>Einheiten</h2></summary>
+		<div id="oel-einheiten" data-oel-bereich>
+			{% if einheiten %}
+			<ul id="Einheitenliste">
+				{% for Einheit in einheiten %}
+				<li class="Einheit"><span>{{ Einheit }}</span> <b title="Offene Einsatzstellen">{{ Einheit.offene_stellen }}</b></li>
+				{% endfor %}
+			</ul>
+			{% else %}
+			<p class="Hinweis">Noch keine Einheiten angelegt.</p>
+			{% endif %}
+		</div>
+		{% if bearbeitbar %}
+		<div class="Formular">
+			<form name="neue_Einheit" class="js-live-form" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
+				{% csrf_token %}
+				<input id="EinheitName" data-erstes-feld name="Name" aria-label="Name der Einheit" placeholder="Name der Einheit" maxlength="50" required>
+				<input type="submit" value="Einheit anlegen">
+			</form>
+		</div>
+		{% endif %}
+	</details>
 </div>
 
-<!-- Abschnitt Meldungen -->
 <div class="Modul mittleresModul">
-    <h2>Einsätze in Arbeit</h2>
-    <div class="minimize-button active">-</div>
-    <div class="minimize-this" style="display:block;">
-        <div class="spacer"></div>
-        {% if einsatzstellen %}
-        <ul id="aktiv">
-            {% for Einsatzstelle in einsatzstellen %}
-            {% if Einsatzstelle.Einheit %}
-            {% if not Einsatzstelle.Abgeschlossen %}
-            <li class="Einsatzstelle" style="background-color: {{ Einsatzstelle.Ort.Farbe }};">
-                {% if autor %}
-                <div class="floating-button">
-                    <form name="Einsatzstelle_fertig" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
-                        {% csrf_token %}
-                        <input hidden class="do-not-show" name="Einsatzstelle" value="{{ Einsatzstelle.pk }}">
-                        <input hidden class="do-not-show" name="DONE" value="1" autocomplete="false">
-                        <input type="submit" class="check" value="erledigt">
-                    </form>
-                </div>
-                {% endif %}
-                <div>
-                {{ Einsatzstelle.Einheit }} @ {{ Einsatzstelle }}
-                </div>
-                <ul class="EinsatzstelleMenu noClick">
-                    <li>
-                        <div class="eingerueckt20">Gemeldet:</div>
-                        <div class="eingerueckt60">{{ Einsatzstelle.Gemeldet }}</div>
-                        <div class="eingerueckt20">Übernommen:</div>
-                        <div class="eingerueckt60">{{ Einsatzstelle.Zugewiesen }}</div>
-                        {% if autor %}
-                        <form name="neueNotiz" action="{% url 'doku:neueNotiz' einsatz.Nummer Einsatzstelle.pk %}" method="post" autocomplete="off">
-                            {% csrf_token %}
-                            <textarea name="Notiz" placeholder="neue Notiz hinzufügen"></textarea>
-                            <input type="submit" class="check" value="Hinzufügen">
-                        </form>
-                        {% endif %}
-                        {% for notiz in notizen %}
-                            {% if notiz.Einsatzstelle == Einsatzstelle %}
-                                <div>
-                                <div class="message-time">{{ notiz.get_datetime_short }}</div>
-                                <div class="message-text">{{ notiz.get_html_multiline }}</div>
-                                </div>
-                            {% endif %}
-                        {% endfor %}
-                    </li>
-                </ul>
-            </li>
-            {% endif %}
-            {% endif %}
-            {% endfor %}
-        </ul>
-        {% endif %}
-    </div>
-    <h2>abgeschlossene Einsätze</h2>
-    <div class="minimize-button active">-</div>
-    <div class="minimize-this" style="display:block;">
-        <div class="spacer"></div>
-        {% if einsatzstellen %}
-        <ul id="fertig">
-            {% for Einsatzstelle in einsatzstellen %}
-            {% if Einsatzstelle.Einheit %}
-            {% if Einsatzstelle.Abgeschlossen %}
-            <li class="Einsatzstelle" style="background-color: {{ Einsatzstelle.Ort.Farbe }};">
-                {{ Einsatzstelle.Einheit }} @ {{ Einsatzstelle }}
-            <ul class="EinsatzstelleMenu noClick">
-                    <li>
-                        <div class="eingerueckt20">Gemeldet:</div>
-                        <div class="eingerueckt60">{{ Einsatzstelle.Gemeldet }}</div>
-                        <div class="eingerueckt20">Übernommen:</div>
-                        <div class="eingerueckt60">{{ Einsatzstelle.Zugewiesen }}</div>
-                        <div class="eingerueckt20">Abgeschlossen:</div>
-                        <div class="eingerueckt60">{{ Einsatzstelle.Abgeschlossen }}</div>
-                        {% if autor %}
-                        <form name="neueNotiz" action="{% url 'doku:neueNotiz' einsatz.Nummer Einsatzstelle.pk %}" method="post" autocomplete="off">
-                            {% csrf_token %}
-                            <textarea name="Notiz" placeholder="neue Notiz hinzufügen"></textarea>
-                            <input type="submit" class="check" value="Hinzufügen">
-                        </form>
-                        {% endif %}
-                        {% for notiz in notizen %}
-                            {% if notiz.Einsatzstelle == Einsatzstelle %}
-                               <li>
-                                <div>
-                                <div class="message-time">{{ notiz.get_datetime_short }}</div>
-                                <div class="message-text">{{ notiz.get_html_multiline }}</div>
-                                </div>
-                               </li>
-                            {% endif %}
-                        {% endfor %}
-                    </li>
-                </ul>
-            </li>
-            {% endif %}
-            {% endif %}
-            {% endfor %}
-        </ul>
-        {% endif %}
-    </div>
+	<details class="Abschnitt" open>
+		<summary><h2>Einsätze in Arbeit</h2></summary>
+		<div id="oel-aktiv" data-oel-bereich>
+			{% if in_arbeit %}
+			<ul id="aktiv">{% for stelle in in_arbeit %}{% include "doku/_einsatzstelle.html" with bereich="in_arbeit" %}{% endfor %}</ul>
+			{% else %}
+			<p class="Hinweis">Keine Einsatzstelle in Arbeit.</p>
+			{% endif %}
+		</div>
+	</details>
+	<details class="Abschnitt" open>
+		<summary><h2>abgeschlossene Einsätze</h2></summary>
+		<div id="oel-fertig" data-oel-bereich>
+			{% if abgeschlossen %}
+			<ul id="fertig">{% for stelle in abgeschlossen %}{% include "doku/_einsatzstelle.html" with bereich="abgeschlossen" %}{% endfor %}</ul>
+			{% else %}
+			<p class="Hinweis">Noch keine Einsatzstelle abgeschlossen.</p>
+			{% endif %}
+		</div>
+	</details>
 </div>
 
 <div class="Modul rechtesModul">
-    <h2 class="do-not-print">offene Einsätze</h2>
-    <div class="minimize-button active">-</div>
-    <div class="minimize-this" style="display:block;">
-        <div class="spacer"></div>
-        {% if autor %}
-        <div class="Formular">
-            <form name="neue_Einsatzstelle" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
-                {% csrf_token %}
-                <input hidden class="do-not-show" autocomplete="false">
-                <input hidden class="do-not-show" name="neueEinsatzstelle" value="1">
-                <input id="EStellenName" name="Name" placeholder="Adresse oder Name" required/>
-                <select class="Ort" name="Ort">
-                    <option value="" disabled selected>Ort</option>
-                    {% for Ort in alle_Orte %}
-                        <option value="{{ Ort.Kurzname }}">{{ Ort.Langname }}</option>
-                    {% endfor %}
-                </select>
-                <input hidden class="Freitext" name="Freitext" placeholder="Freitext Ort">
-                <input id="EStellenAnmerkungen" name="Anmerkungen" placeholder="Anmerkungen"/>
-                <input type="submit" class="check" value="Einsatzstelle hinzufügen">
-            </form>
-            <script>
-                $(".Freitext").hide();
-                $(".Ort").change(function() {
-                    if($(".Ort option:selected").text() == "Freitext") {
-                        $(".Freitext").show();
-                    } else {
-                        $(".Freitext").hide();
-                    }
-                });
-            </script>
-        </div>
-        {% endif %}
-        {% if einsatzstellen %}
-        <ul id="offen">
-            {% for Einsatzstelle in einsatzstellen %}
-            {% if not Einsatzstelle.Einheit %}
-            <li class="Einsatzstelle" style="background-color: {{ Einsatzstelle.Ort.Farbe }};">
-                {{ Einsatzstelle }}
-                <ul class="EinsatzstelleMenu noClick">
-                    <li>
-                        <div class="eingerueckt20">Gemeldet:</div>
-                        <div class="eingerueckt60">{{ Einsatzstelle.Gemeldet }}</div>
-                    {% if autor %}
-                        <form name="Einsatzuebernahme" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
-                            {% csrf_token %}
-                            <input hidden class="do-not-show" name="Einsatzstelle" value="{{ Einsatzstelle.pk }}">
-                            <select class="Einheit" name="Einheit" required>
-                                <option value="" disabled selected>Einheit</option>
-                                {% for Einheit in einheiten %}
-                                <option value="{{ Einheit.pk }}">
-                                    {{ Einheit }} ({{ Einheit.getAnzahlEinsatzstellen }})
-                                </option>
-                                {% endfor %}
-                            </select>
-                            <input type="submit" class="check" value="Einsatz zuweisen">
-                        </form>
-                        {% endif %}
-                    </li>
-                    <li>
-                    {% if autor %}
-                        <form name="neueNotiz" action="{% url 'doku:neueNotiz' einsatz.Nummer Einsatzstelle.pk %}" method="post" autocomplete="off">
-                            {% csrf_token %}
-                            <textarea name="Notiz" placeholder="neue Notiz hinzufügen"></textarea>
-                            <input type="submit" class="check" value="Hinzufügen">
-                        </form>
-                        {% endif %}
-                        {% for notiz in notizen %}
-                            {% if notiz.Einsatzstelle == Einsatzstelle %}
-                               <li>
-                                <div>
-                                <div class="message-time">{{ notiz.get_datetime_short }}</div>
-                                <div class="message-text">{{ notiz.get_html_multiline }}</div>
-                                </div>
-                               </li>
-                            {% endif %}
-                        {% endfor %}
-                    </li>
-                </ul>
-            </li>
-            {% endif %}
-            {% endfor %}
-        </ul>
-        {% endif %}
-    </div>
+	<details class="Abschnitt" open>
+		<summary><h2>offene Einsätze</h2></summary>
+		{% if bearbeitbar %}
+		<div class="Formular">
+			<form name="neue_Einsatzstelle" class="js-live-form" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off"
+				  data-unklar="Es ist unklar, ob die Einsatzstelle gespeichert wurde. Bitte erneut absenden, sie wird dadurch nicht doppelt angelegt.">
+				{% csrf_token %}
+				<input type="hidden" name="neueEinsatzstelle" value="1">
+				<!-- Eindeutiger Schlüssel je Eintrag, wird von formulare.js gesetzt -->
+				<input type="hidden" name="Schluessel" value="">
+				<input id="EStellenName" data-erstes-feld name="Name" aria-label="Adresse oder Name" placeholder="Adresse oder Name" maxlength="50"
+					   value="{% if eingaben.neueEinsatzstelle %}{{ eingaben.Name|default:"" }}{% endif %}" required>
+				{% include "doku/_ortauswahl.html" %}
+				<input id="EStellenAnmerkungen" name="Anmerkungen" aria-label="Anmerkungen" placeholder="Anmerkungen" value="{{ eingaben.Anmerkungen|default:"" }}">
+				<input type="submit" value="Einsatzstelle hinzufügen">
+			</form>
+		</div>
+		{% endif %}
+		<div id="oel-offen" data-oel-bereich>
+			{% if offen %}
+			<ul id="offen">{% for stelle in offen %}{% include "doku/_einsatzstelle.html" with bereich="offen" %}{% endfor %}</ul>
+			{% else %}
+			<p class="Hinweis">Keine offenen Einsatzstellen.</p>
+			{% endif %}
+		</div>
+	</details>
 </div>
-{% else %}
-<h2>Kein Einsatz mit dieser Nummer vorhanden!</h2>
-{% endif %}
-<script type="text/javascript" src="{% static_v 'doku/einsatz.js' %}"></script>
 {% endblock %}

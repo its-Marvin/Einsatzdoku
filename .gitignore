@@ -111,3 +111,10 @@ venv.bak/
 
 # old Dev files
 *.old
+FINDINGS.md
+
+# Von collectstatic erzeugt
+/staticfiles/
+
+# Datenbanksicherungen (personenbezogene Daten)
+*.dump

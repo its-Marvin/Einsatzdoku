@@ -1,176 +1,232 @@
-'use strict';
 /*
- * Zentraler Zustands-Store fuer die Einsatzansicht.
+ * Zentraler Zustands-Store der Einsatz- und ÖEL-Ansicht.
  *
- * Der Server meldet ueber Server-Sent-Events (/<id>/events) nur, dass sich
- * etwas geaendert hat. Daraufhin holt der Client den kompletten Snapshot
- * (/<id>/state). Dadurch sehen alle geoeffneten Geraete garantiert denselben
- * Zustand. Faellt die SSE-Verbindung aus, wird automatisch auf Polling
- * zurueckgefallen.
+ * Der Server meldet über Server-Sent-Events (/<id>/events) nur, dass sich
+ * etwas geändert hat. Daraufhin holt der Client den kompletten Snapshot
+ * (/<id>/state). Fällt die SSE-Verbindung aus, wird abgefragt.
+ *
+ * Browser erlauben über HTTP/1.1 nur sechs Verbindungen je Server. Deshalb
+ * wird der Stream geschlossen, solange der Tab im Hintergrund ist, und beim
+ * Zurückkehren neu abgeglichen.
  */
+import {ladeJson} from './api.js';
+import {anmeldeHinweis, schliesse} from './toast.js';
 
-const listeners = new Set();
+const ABFRAGE_INTERVALL = 3000;
+// Auch bei offenem Stream regelmäßig prüfen: ein abgerissenes WLAN meldet der
+// Browser sonst erst nach Minuten. Dank ETag kostet das fast nichts.
+const KONTROLL_INTERVALL = 20000;
+const MAX_WARTEZEIT = 30000;
+
+const zuhoerer = new Set();
+const statusZuhoerer = new Set();
 
 let state = null;
-let version = -1;
-let source = null;
-let pollTimer = null;
-let reconnectTimer = null;
-let backoff = 1000;
-let laufendeAbfrage = null;
-
-const POLL_INTERVAL = 3000;
-const MAX_BACKOFF = 30000;
+let etag = null;
+let quelle = null;
+let quelleOffen = false;
+let abfrageUhr = null;
+let verbindungsUhr = null;
+let wartezeit = 1000;
+let laufend = null;
+let nochmal = false;
+let stand = null;
+let zustand = 'verbinde';
 
 export function getEinsatzId() {
-    if (document.body && document.body.dataset.einsatzId) {
-        return document.body.dataset.einsatzId;
-    }
-    const match = window.location.pathname.match(/^\/(\d+)(\/|$)/);
-    return match ? match[1] : null;
+    return document.body.dataset.einsatzId || null;
 }
 
 export function getState() {
     return state;
 }
 
-export function getVersion() {
-    return version;
-}
-
-export function subscribe(callback) {
-    listeners.add(callback);
-    if (state) {
-        sicherAufrufen(callback);
-    }
-    return () => listeners.delete(callback);
-}
-
-function sicherAufrufen(callback) {
+function aufrufen(funktion, wert) {
     try {
-        callback(state);
+        funktion(wert);
     } catch (err) {
         console.error('Fehler beim Aktualisieren der Ansicht', err);
     }
 }
 
-function benachrichtigen() {
-    listeners.forEach(sicherAufrufen);
-}
-
-export function refresh(force = false) {
-    const id = getEinsatzId();
-    if (!id) {
-        return Promise.resolve(null);
-    }
-    if (laufendeAbfrage) {
-        return laufendeAbfrage;
-    }
-    laufendeAbfrage = fetch('/' + id + '/state', {
-        headers: {'Accept': 'application/json'},
-        credentials: 'same-origin'
-    })
-        .then(res => {
-            if (!res.ok) {
-                throw new Error('HTTP ' + res.status);
-            }
-            return res.json();
-        })
-        .then(daten => {
-            if (force || daten.version !== version) {
-                state = daten;
-                version = daten.version;
-                benachrichtigen();
-            }
-            return daten;
-        })
-        .catch(err => {
-            console.warn('Einsatzzustand konnte nicht geladen werden', err);
-            return null;
-        })
-        .finally(() => {
-            laufendeAbfrage = null;
-        });
-    return laufendeAbfrage;
-}
-
-function pollingStarten() {
-    if (pollTimer === null) {
-        pollTimer = window.setInterval(() => refresh(), POLL_INTERVAL);
+export function subscribe(funktion) {
+    zuhoerer.add(funktion);
+    if (state) {
+        aufrufen(funktion, state);
     }
 }
 
-function pollingStoppen() {
-    if (pollTimer !== null) {
-        window.clearInterval(pollTimer);
-        pollTimer = null;
-    }
+export function subscribeStatus(funktion) {
+    statusZuhoerer.add(funktion);
+    aufrufen(funktion, {zustand, stand});
 }
 
-function verbindungAufbauen() {
-    const id = getEinsatzId();
-    if (!id) {
+function statusSetzen(neu) {
+    zustand = neu;
+    statusZuhoerer.forEach(funktion => aufrufen(funktion, {zustand, stand}));
+}
+
+function abgemeldet(login) {
+    if (zustand !== 'abgemeldet') {
+        anmeldeHinweis(login);
+    }
+    streamSchliessen();
+    statusSetzen('abgemeldet');
+}
+
+async function einmalLaden() {
+    const ergebnis = await ladeJson('/' + getEinsatzId() + '/state', etag);
+    if (ergebnis.status === 'abgemeldet') {
+        abgemeldet(ergebnis.login);
         return;
     }
-    if (!('EventSource' in window)) {
-        pollingStarten();
+    if (ergebnis.status === 'fehler') {
+        streamSchliessen();
+        statusSetzen('unterbrochen');
+        verbindenPlanen();
         return;
     }
-    if (source) {
-        source.close();
+    if (ergebnis.status === 'neu') {
+        // Sitzung abgelaufen, aber Lesen ohne Anmeldung ist erlaubt: der Server
+        // liefert dann einen gekürzten Stand, der hier nicht hingehört
+        if (ergebnis.daten.angemeldet === false && 'angemeldet' in document.body.dataset) {
+            abgemeldet(null);
+            return;
+        }
+        const geaendert = !state || ergebnis.daten.version !== state.version;
+        state = ergebnis.daten;
+        etag = ergebnis.etag;
+        if (geaendert) {
+            zuhoerer.forEach(funktion => aufrufen(funktion, state));
+        }
     }
-    source = new EventSource('/' + id + '/events?version=' + Math.max(version, 0));
+    if (zustand === 'abgemeldet') {
+        schliesse('anmeldung');
+    }
+    stand = new Date();
+    statusSetzen(quelleOffen ? 'live' : 'abfrage');
+}
 
-    source.onopen = () => {
-        backoff = 1000;
-        pollingStoppen();
-        // Nach (Wieder-)Verbindung sicherheitshalber den Stand abgleichen
+/*
+ * Lädt den aktuellen Stand. Trifft während einer laufenden Abfrage eine
+ * weitere Änderung ein, wird danach noch einmal geladen - die laufende
+ * Antwort muss die Änderung ja noch nicht enthalten.
+ */
+export function refresh() {
+    if (!getEinsatzId()) {
+        return Promise.resolve();
+    }
+    if (laufend) {
+        nochmal = true;
+        return laufend;
+    }
+    laufend = (async () => {
+        do {
+            nochmal = false;
+            await einmalLaden();
+        } while (nochmal);
+    })().finally(() => {
+        laufend = null;
+    });
+    return laufend;
+}
+
+function abfrageTakten() {
+    window.clearTimeout(abfrageUhr);
+    if (!document.hidden) {
+        abfrageUhr = window.setTimeout(() => refresh().finally(abfrageTakten),
+            quelleOffen ? KONTROLL_INTERVALL : ABFRAGE_INTERVALL);
+    }
+}
+
+function streamSchliessen() {
+    if (quelle) {
+        quelle.close();
+        quelle = null;
+    }
+    if (quelleOffen) {
+        quelleOffen = false;
+        abfrageTakten();
+    }
+}
+
+function verbindenPlanen() {
+    if (verbindungsUhr !== null || document.hidden) {
+        return;
+    }
+    // Zufälliger Anteil, damit nach einem Serverneustart nicht alle Geräte
+    // gleichzeitig zurückkommen
+    const dauer = wartezeit * (0.5 + Math.random() / 2);
+    wartezeit = Math.min(wartezeit * 2, MAX_WARTEZEIT);
+    verbindungsUhr = window.setTimeout(() => {
+        verbindungsUhr = null;
+        verbinden();
+    }, dauer);
+}
+
+function verbinden() {
+    if (!('EventSource' in window) || quelle || document.hidden) {
+        return;
+    }
+    if (zustand === 'abgemeldet') {
+        // Die Abfrage läuft weiter und bemerkt die Neuanmeldung
+        verbindenPlanen();
+        return;
+    }
+    const neu = new EventSource('/' + getEinsatzId() + '/events?version=' + (state ? state.version : 0));
+    quelle = neu;
+    neu.onopen = () => {
+        quelleOffen = true;
+        wartezeit = 1000;
+        abfrageTakten();
+        // Zwischen letztem Stand und Verbindungsaufbau kann etwas passiert sein
         refresh();
     };
-
-    source.addEventListener('change', () => refresh());
-
-    source.onerror = () => {
-        if (source) {
-            source.close();
-            source = null;
-        }
-        // Bis zur Wiederverbindung sicherstellen, dass Aenderungen ankommen
-        pollingStarten();
-        if (reconnectTimer === null) {
-            reconnectTimer = window.setTimeout(() => {
-                reconnectTimer = null;
-                verbindungAufbauen();
-            }, backoff);
-            backoff = Math.min(backoff * 2, MAX_BACKOFF);
-        }
-    };
-}
-
-export function start() {
-    const id = getEinsatzId();
-    if (!id) {
-        return;
-    }
-    refresh(true).then(() => verbindungAufbauen());
-
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
+    neu.addEventListener('change', event => {
+        if (!state || JSON.parse(event.data).version !== state.version) {
             refresh();
         }
     });
-    window.addEventListener('online', () => {
+    neu.onerror = () => {
+        if (quelle !== neu) {
+            return;
+        }
+        streamSchliessen();
+        verbindenPlanen();
+        // Klärt sofort, ob nur der Stream oder die ganze Verbindung weg ist
         refresh();
-        verbindungAufbauen();
+    };
+}
+
+function fortsetzen() {
+    window.clearTimeout(verbindungsUhr);
+    verbindungsUhr = null;
+    wartezeit = 1000;
+    refresh().finally(() => {
+        verbinden();
+        abfrageTakten();
     });
 }
 
-// Automatisch starten, sobald das Modul geladen ist
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', start);
-} else {
-    start();
+function pausieren() {
+    streamSchliessen();
+    window.clearTimeout(abfrageUhr);
+    window.clearTimeout(verbindungsUhr);
+    verbindungsUhr = null;
 }
 
-// Auch fuer klassische (nicht-modulare) Skripte erreichbar machen
-window.EinsatzStore = {subscribe, getState, getVersion, refresh, getEinsatzId};
+export function start() {
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            pausieren();
+        } else {
+            fortsetzen();
+        }
+    });
+    window.addEventListener('online', fortsetzen);
+    window.addEventListener('offline', () => {
+        streamSchliessen();
+        statusSetzen('unterbrochen');
+    });
+    fortsetzen();
+}

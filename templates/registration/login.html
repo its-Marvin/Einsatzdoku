@@ -1,37 +1,25 @@
 {% extends "doku/base_generic.html" %}
+{% block title %}Anmelden{% endblock %}
 {% block content %}
 <div class="Modul Login">
-<h2>Bitte anmelden!</h2>
-{% if form.errors %}
-  <p>Your username and password didn't match. Please try again.</p>
-{% endif %}
-
-{% if next %}
-  {% if user.is_authenticated %}
-    <p>Your account doesn't have access to this page. To proceed,
-    please login with an account that has access.</p>
-  {% else %}
-    <p>Please login to see this page.</p>
-  {% endif %}
-{% endif %}
-
-<form method="post">
-{% csrf_token %}
-<table>
-
-<tr>
-  <td>{{ form.username.label_tag }}</td>
-  <td>{{ form.username }}</td>
-</tr>
-
-<tr>
-  <td>{{ form.password.label_tag }}</td>
-  <td>{{ form.password }}</td>
-</tr>
-</table>
-
-<input type="submit" value="Anmelden" />
-<input type="hidden" name="next" value="{{ next }}" />
-</form>
+	<h2>Bitte anmelden!</h2>
+	{% if form.errors %}
+		<div class="Hinweis Fehler" role="alert">
+		{% for fehler in form.non_field_errors %}<p>{{ fehler }}</p>{% empty %}<p>Bitte Benutzername und Passwort eingeben.</p>{% endfor %}
+		</div>
+	{% elif next and user.is_authenticated %}
+		<p class="Hinweis">Dieses Konto hat keinen Zugriff auf die Seite. Bitte mit einem berechtigten Konto anmelden.</p>
+	{% elif next and next != "/" %}
+		<p class="Hinweis">Zum Fortfahren bitte anmelden.</p>
+	{% endif %}
+	<form method="post">
+		{% csrf_token %}
+		<label for="id_username">Benutzername</label>
+		<input id="id_username" name="username" value="{{ form.username.value|default_if_none:"" }}" maxlength="150" autocomplete="username" autocapitalize="none" autofocus required>
+		<label for="id_password">Passwort</label>
+		<input id="id_password" name="password" type="password" autocomplete="current-password" required>
+		<input type="hidden" name="next" value="{{ next }}">
+		<input type="submit" value="Anmelden">
+	</form>
 </div>
 {% endblock %}

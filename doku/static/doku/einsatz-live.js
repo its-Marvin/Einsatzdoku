@@ -1,282 +1,249 @@
-'use strict';
 /*
- * Rendert die veraenderlichen Bereiche der Einsatzansicht aus dem zentralen
- * Zustand (state-store.js) und verschickt Formulare per fetch, damit kein
- * Seiten-Reload noetig ist. Alle geoeffneten Geraete zeigen damit denselben
- * Stand.
+ * Einsatzansicht: hält Meldungen, Stärken, Fahrzeuge, Personen und Grunddaten
+ * auf dem Stand des zentralen Stores (state-store.js).
  */
-import {subscribe, refresh} from './state-store.js'
+import {subscribe, subscribeStatus, start} from './state-store.js';
+import {initEingaben} from './formulare.js';
+import {zeigeStatus} from './status.js';
+import {toast} from './toast.js';
 
-function csrfToken() {
-    const feld = document.querySelector("[name=csrfmiddlewaretoken]");
-    return feld ? feld.value : "";
+const HERVORHEBUNG = 6000;
+const ZEITZONE = 'Europe/Berlin';
+
+const tagFormat = new Intl.DateTimeFormat('de-DE',
+    {day: '2-digit', month: '2-digit', year: 'numeric', timeZone: ZEITZONE});
+const zeitFormat = new Intl.DateTimeFormat('de-DE',
+    {hour: '2-digit', minute: '2-digit', timeZone: ZEITZONE});
+
+/* Element mit Klasse und Text; Daten landen immer in textContent */
+function neu(tag, klasse, text) {
+    const element = document.createElement(tag);
+    if (klasse) {
+        element.className = klasse;
+    }
+    if (text) {
+        element.textContent = text;
+    }
+    return element;
 }
 
-function istFokussiert(element) {
-    return element && document.activeElement === element;
-}
-
-function staerkeText(eintrag) {
-    return eintrag.Zugfuehrer + "/" + eintrag.Gruppenfuehrer + "/" + eintrag.Mannschaft
-        + " (" + eintrag.Atemschutz + " AGT)";
-}
-
-function tooltipsAktualisieren(container) {
-    if (window.jQuery && jQuery.fn.tooltip) {
-        jQuery(container).find('[data-toggle="tooltip"]').tooltip();
+function textSetzen(element, text) {
+    if (element.textContent !== text) {
+        element.textContent = text;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Grunddaten
-// ---------------------------------------------------------------------------
-let endeBereitsBekannt = null;
+function zeitText(iso) {
+    const zeitpunkt = new Date(iso);
+    const tag = tagFormat.format(zeitpunkt);
+    const uhr = zeitFormat.format(zeitpunkt);
+    return tag === tagFormat.format(new Date()) ? uhr : tag + ' ' + uhr;
+}
 
+// ---------------------------------------------------------------------------
+// Meldungen
+// ---------------------------------------------------------------------------
+const meldungsliste = document.getElementById('Meldungsliste');
+// Startzustand vom Server übernehmen, damit nur wirklich Neues auffällt
+const meldungselemente = new Map(Array.from(meldungsliste.querySelectorAll('[data-pk]'),
+    li => [Number(li.dataset.pk), li]));
+
+function meldungErzeugen(pk) {
+    const li = neu('li', 'Meldung neu');
+    li.dataset.pk = pk;
+    li.append(neu('time', 'Meldung-zeit'), neu('span', 'Meldung-text'),
+        neu('strong', 'Meldung-marke'), neu('span', 'Meldung-autor'));
+    window.setTimeout(() => li.classList.remove('neu'), HERVORHEBUNG);
+    return li;
+}
+
+function meldungFuellen(li, meldung) {
+    const [zeit, text, marke, autor] = li.children;
+    zeit.dateTime = meldung.Erstellt;
+    textSetzen(zeit, zeitText(meldung.Erstellt));
+    textSetzen(text, meldung.Inhalt);
+    textSetzen(marke, meldung.Wichtig ? 'Wichtig' : '');
+    textSetzen(autor, meldung.Autor);
+    li.classList.toggle('Wichtig', meldung.Wichtig);
+    li.style.backgroundColor = !meldung.Wichtig && meldung.Farbe ? meldung.Farbe : '';
+}
+
+function renderMeldungen(state) {
+    // Neueste zuerst; bei gleichem Zeitstempel entscheidet die pk wie im Modell
+    const meldungen = state.meldungen.slice().sort((a, b) =>
+        (new Date(b.Erstellt) - new Date(a.Erstellt)) || (b.pk - a.pk));
+    const vorhanden = new Set(meldungen.map(meldung => meldung.pk));
+    meldungselemente.forEach((li, pk) => {
+        if (!vorhanden.has(pk)) {
+            li.remove();
+            meldungselemente.delete(pk);
+        }
+    });
+    meldungen.forEach((meldung, position) => {
+        let li = meldungselemente.get(meldung.pk);
+        if (!li) {
+            li = meldungErzeugen(meldung.pk);
+            meldungselemente.set(meldung.pk, li);
+        }
+        meldungFuellen(li, meldung);
+        if (meldungsliste.children[position] !== li) {
+            meldungsliste.insertBefore(li, meldungsliste.children[position] || null);
+        }
+    });
+    document.getElementById('Meldungen-leer').hidden = meldungen.length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Grunddaten (Anzeigen; die Eingabefelder übernimmt formulare.js)
+// ---------------------------------------------------------------------------
 function renderGrunddaten(state) {
     const einsatz = state.einsatz;
-
-    const felder = [
-        [document.querySelector("input[name='extENr']"), einsatz.extNummer === null ? "" : einsatz.extNummer],
-        [document.querySelector("input[name='einsatzleiter']"), einsatz.Einsatzleiter || ""],
-        [document.querySelector("input[name='adresse']"), einsatz.Adresse || ""]
-    ];
-    felder.forEach(([element, wert]) => {
-        // Eingaben anderer Geraete uebernehmen, aber nie waehrend des Tippens
-        if (element && !istFokussiert(element) && element.value !== String(wert)) {
-            element.value = wert;
-        }
-    });
-
-    // Nur-Lese-Anzeige (z.B. fuer nicht angemeldete Betrachter)
     const texte = {
-        'extNummer': einsatz.extNummer === null || einsatz.extNummer === undefined || einsatz.extNummer === ""
-            ? String(einsatz.Nummer)
-            : String(einsatz.extNummer),
-        'Einsatzleiter': einsatz.Einsatzleiter || "Kein Einsatzleiter eingetragen!",
-        'Adresse': einsatz.Adresse || ""
+        extNummer: String(einsatz.extNummer || einsatz.Nummer),
+        Einsatzleiter: einsatz.Einsatzleiter || 'Kein Einsatzleiter eingetragen!',
+        Adresse: einsatz.Adresse
     };
     document.querySelectorAll('[data-live-text]').forEach(element => {
-        const wert = texte[element.dataset.liveText];
-        if (wert !== undefined && element.textContent !== wert) {
-            element.textContent = wert;
-        }
+        textSetzen(element, texte[element.dataset.liveText]);
     });
 
-    // Einsatzende: sobald der Einsatz beendet wurde, muessen alle Geraete in
-    // die Abschlussansicht wechseln (Formulare weg, Ende sichtbar).
-    const beendet = Boolean(einsatz.Ende);
-    if (endeBereitsBekannt === null) {
-        endeBereitsBekannt = beendet;
-    } else if (beendet && !endeBereitsBekannt) {
-        endeBereitsBekannt = true;
-        window.location.reload();
+    // Mit dem Einsatzende wird auch die ÖEL gesperrt
+    const hinweis = document.getElementById('offene-stellen');
+    if (hinweis) {
+        const offen = state.einsatzstellen.offen;
+        hinweis.hidden = offen === 0;
+        textSetzen(hinweis, offen === 0 ? '' : 'Achtung: '
+            + (offen === 1 ? '1 Einsatzstelle ist' : offen + ' Einsatzstellen sind')
+            + ' noch offen. Nach dem Einsatzende kann die ÖEL nicht mehr bearbeitet werden.');
     }
 }
 
 // ---------------------------------------------------------------------------
-// Fahrzeuge und Staerken
+// Fahrzeuge und Stärken
 // ---------------------------------------------------------------------------
 function renderFahrzeuge(state) {
-    const liste = document.getElementById('Fahrzeugliste');
-    if (!liste) {
+    const summen = document.getElementById('Staerkeliste');
+    const fahrzeuge = document.getElementById('Fahrzeugliste');
+    if (!summen) {
         return;
     }
-    const staerken = state.staerken || {};
-    const gesamt = staerken['Gesamt'];
-    const teile = [];
-
-    if (gesamt) {
-        const personal = gesamt.zugfuehrer + gesamt.gruppenfuehrer + gesamt.mannschaft;
-        teile.push('<li class="SummePersonal Wichtig">'
-            + '<center class="do-not-print">Insgesamt ' + personal + ' Einsatzkräfte</center>'
-            + '<span class="do-not-show">Insgesamt ' + personal + ' Einsatzkräfte</span></li>');
-        teile.push('<li class="SummePersonal Wichtig">'
-            + '<center class="do-not-print">davon ' + gesamt.atemschutz + ' AGT</center></li>');
-    }
-
-    Object.keys(staerken).forEach(name => {
-        if (name === 'Gesamt') {
-            return;
-        }
-        const zug = staerken[name];
-        teile.push('<li class="SummePersonal Wichtig">' + escapeHtml(name) + ': <div>'
-            + zug.zugfuehrer + '/' + zug.gruppenfuehrer + '/' + zug.mannschaft
-            + ' (' + zug.atemschutz + ' AGT)</div></li>');
-    });
-
-    (state.fahrzeuge || []).forEach(fahrzeug => {
-        teile.push('<li class="Fahrzeug" style="background-color: ' + escapeHtml(fahrzeug.Farbe) + ';"'
-            + ' data-toggle="tooltip" data-placement="bottom"'
-            + ' title="' + escapeHtml(fahrzeug.Typ + ' - ' + fahrzeug.Ort) + '">'
-            + escapeHtml(fahrzeug.Funkname) + ' - Stärke: ' + staerkeText(fahrzeug)
-            + '</li>');
-    });
-
-    liste.innerHTML = teile.join('');
-    tooltipsAktualisieren(liste);
+    const {Gesamt: gesamt, ...zuege} = state.staerken;
+    const personal = gesamt.zugfuehrer + gesamt.gruppenfuehrer + gesamt.mannschaft;
+    summen.replaceChildren(
+        neu('li', 'SummePersonal Gesamt Wichtig', 'Insgesamt ' + personal + ' Einsatzkräfte'),
+        neu('li', 'SummePersonal Gesamt Wichtig', 'davon ' + gesamt.atemschutz + ' AGT'),
+        ...Object.entries(zuege).map(([name, zug]) => {
+            const li = neu('li', 'SummePersonal Wichtig');
+            li.append(neu('span', '', name + ':'), ' ', neu('span', '', zug.zugfuehrer + '/' + zug.gruppenfuehrer
+                + '/' + zug.mannschaft + ' (' + zug.atemschutz + ' AGT)'));
+            return li;
+        }));
+    fahrzeuge.replaceChildren(...state.fahrzeuge.map(fahrzeug => {
+        const li = neu('li', 'Fahrzeug');
+        li.style.backgroundColor = fahrzeug.Farbe;
+        li.append(neu('span', '', fahrzeug.Funkname + ' - Stärke: ' + fahrzeug.Zugfuehrer + '/'
+            + fahrzeug.Gruppenfuehrer + '/' + fahrzeug.Mannschaft + ' (' + fahrzeug.Atemschutz + ' AGT)'),
+        neu('small', '', fahrzeug.Typ + ' - ' + fahrzeug.Ort));
+        return li;
+    }));
 }
 
 // ---------------------------------------------------------------------------
 // Beteiligte Personen
 // ---------------------------------------------------------------------------
+function personUebernehmen(person) {
+    const felder = document.forms.neue_Person.elements;
+    ['Nachname', 'Vorname', 'Rolle', 'Notizen'].forEach(name => {
+        felder[name].value = person[name];
+    });
+    felder.Notizen.focus();
+}
+
 function renderPersonen(state) {
     const liste = document.getElementById('Personenliste');
     if (!liste) {
         return;
     }
-    const teile = (state.personen || []).map(person => {
-        const beschriftung = person.Nachname + ', ' + person.Vorname + ' (' + person.Rolle + ')';
-        return '<li class="Person"'
-            + ' data-nachname="' + escapeHtml(person.Nachname) + '"'
-            + ' data-vorname="' + escapeHtml(person.Vorname) + '"'
-            + ' data-rolle="' + escapeHtml(person.Rolle) + '"'
-            + ' data-notizen="' + escapeHtml(person.Notizen || '') + '"'
-            + (person.Notizen ? ' data-toggle="tooltip" title="' + escapeHtml(person.Notizen) + '"' : '')
-            + ' data-placement="bottom">'
-            + escapeHtml(beschriftung)
-            + '<ul class="do-not-show"><li>' + escapeHtml(person.Notizen || '') + '</li></ul>'
-            + '</li>';
-    });
-    liste.innerHTML = teile.join('');
-    tooltipsAktualisieren(liste);
-}
-
-function escapeHtml(wert) {
-    return String(wert === null || wert === undefined ? '' : wert)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-// ---------------------------------------------------------------------------
-// Formulare ohne Seiten-Reload abschicken
-// ---------------------------------------------------------------------------
-function formularAbsenden(form) {
-    const daten = new FormData(form);
-    const absenden = form.querySelectorAll('input[type=submit], button[type=submit]');
-    absenden.forEach(btn => btn.disabled = true);
-
-    return fetch(form.action, {
-        method: 'POST',
-        body: daten,
-        credentials: 'same-origin',
-        headers: {
-            'X-CSRFToken': csrfToken(),
-            'X-Requested-With': 'fetch',
-            'Accept': 'application/json'
+    const fokus = liste.contains(document.activeElement) ? document.activeElement.dataset.pk : null;
+    liste.replaceChildren(...state.personen.map(person => {
+        const li = neu('li', 'Person');
+        li.append(neu('span', '', person.Nachname + ', ' + person.Vorname + ' (' + person.Rolle + ')'));
+        if ('bearbeitbar' in liste.dataset) {
+            const knopf = neu('button', 'Bearbeiten do-not-print', 'Ändern');
+            knopf.type = 'button';
+            knopf.dataset.pk = person.pk;
+            knopf.setAttribute('aria-label', person.Nachname + ', ' + person.Vorname + ' ändern');
+            knopf.addEventListener('click', () => personUebernehmen(person));
+            li.append(knopf);
         }
-    })
-        .then(res => res.json().catch(() => ({ok: res.ok})))
-        .then(antwort => {
-            if (antwort && antwort.redirect) {
-                window.location.href = antwort.redirect;
-                return;
-            }
-            if (antwort && antwort.ok === false) {
-                alert(antwort.error || 'Die Eingabe konnte nicht gespeichert werden.');
-                return;
-            }
-            form.reset();
-            if (form.name === 'neue_Meldung') {
-                // form.reset() stellt die vom Server gesetzte Vorauswahl
-                // (Zug des Einsatzortes) wieder her, Fokus zurueck ins Textfeld
-                const inhalt = form.querySelector('#MeldungInhalt');
-                if (inhalt) {
-                    inhalt.focus();
-                }
-            }
-            refresh();
-        })
-        .catch(err => {
-            console.error('Absenden fehlgeschlagen', err);
-            alert('Keine Verbindung zum Server - die Eingabe wurde nicht gespeichert.');
-        })
-        .finally(() => {
-            absenden.forEach(btn => btn.disabled = false);
-        });
-}
-
-function feldSpeichern(url, daten) {
-    return fetch(url, {
-        method: 'POST',
-        body: new URLSearchParams(daten),
-        credentials: 'same-origin',
-        headers: {
-            'X-CSRFToken': csrfToken(),
-            'X-Requested-With': 'fetch',
-            'Content-Type': 'application/x-www-form-urlencoded'
+        if (person.Notizen) {
+            li.append(neu('small', '', person.Notizen));
         }
-    }).then(() => refresh());
-}
-
-function initFormulare() {
-    document.querySelectorAll('form.js-live-form').forEach(form => {
-        form.addEventListener('submit', event => {
-            event.preventDefault();
-            if (!form.checkValidity()) {
-                form.reportValidity();
-                return;
-            }
-            formularAbsenden(form);
-        });
-    });
-
-    document.querySelectorAll('[data-numeric-only]').forEach(feld => {
-        const nurZiffern = () => {
-            const gefiltert = feld.value.replace(/[^0-9]/g, '');
-            if (gefiltert !== feld.value) {
-                const pos = feld.selectionStart;
-                feld.value = gefiltert;
-                try {
-                    feld.setSelectionRange(pos - 1, pos - 1);
-                } catch (e) {
-                    /* Feldtyp unterstuetzt keine Auswahl */
-                }
-            }
-        };
-        feld.addEventListener('input', nurZiffern);
-        feld.addEventListener('paste', () => setTimeout(nurZiffern, 0));
-        feld.addEventListener('keypress', event => {
-            if (event.key.length === 1 && !/[0-9]/.test(event.key)) {
-                event.preventDefault();
-            }
-        });
-    });
-
-    document.querySelectorAll('[data-live-field]').forEach(feld => {
-        feld.addEventListener('change', () => {
-            if (typeof feld.checkValidity === 'function' && !feld.checkValidity()) {
-                if (typeof feld.reportValidity === 'function') {
-                    feld.reportValidity();
-                }
-                return;
-            }
-            const url = feld.dataset.liveField;
-            const daten = {};
-            daten[feld.name] = feld.value;
-            feldSpeichern(url, daten);
-        });
-    });
+        return li;
+    }));
+    const knopf = fokus && liste.querySelector('[data-pk="' + fokus + '"]');
+    if (knopf) {
+        knopf.focus();
+    }
 }
 
 // ---------------------------------------------------------------------------
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initFormulare);
-} else {
-    initFormulare();
+// Bedienhilfen
+// ---------------------------------------------------------------------------
+/* Stärke "0/1/5": Schrägstriche ergänzen und am Ende ins nächste Feld gehen */
+function initBesatzung() {
+    document.querySelectorAll('[data-besatzung]').forEach(feld => {
+        feld.addEventListener('input', event => {
+            const amEnde = feld.selectionStart === feld.value.length;
+            feld.value = feld.value.replace(/[^0-9]/g, '').slice(0, 3).split('').join('/');
+            // Nur beim Tippen weiterspringen, nicht beim Zurückkehren mit Tab
+            if (amEnde && feld.value.length === feld.maxLength && !(event.inputType || '').startsWith('delete')) {
+                feld.form.elements.Atemschutz.focus();
+            }
+        });
+    });
 }
 
-subscribe(state => {
-    if (!state) {
+/* Nach der Zugauswahl direkt ins Textfeld springen */
+function initZugauswahl() {
+    const zug = document.getElementById('MeldungZug');
+    if (!zug) {
         return;
     }
-    renderGrunddaten(state);
-    renderFahrzeuge(state);
-    renderPersonen(state);
-});
+    // Nicht bei Tastaturbedienung: dort löst schon jede Pfeiltaste ein change aus
+    let perTastatur = false;
+    zug.addEventListener('keydown', () => { perTastatur = true; });
+    zug.addEventListener('pointerdown', () => { perTastatur = false; });
+    zug.addEventListener('change', () => {
+        if (!perTastatur) {
+            document.getElementById('MeldungInhalt').focus();
+        }
+    });
+}
 
+/* Nach dem Einsatzende wird die Dokumentation automatisch heruntergeladen */
+function initAutoPdf() {
+    const link = document.getElementById('auto-pdf');
+    if (link) {
+        window.history.replaceState(null, '', window.location.pathname);
+        toast('Einsatz beendet. Die Dokumentation wird als PDF heruntergeladen.');
+        link.click();
+    }
+}
 
+/* Am Rechner sofort schreibbereit; auf dem Handy würde das die Tastatur öffnen */
+function initFokus() {
+    const inhalt = document.getElementById('MeldungInhalt');
+    if (inhalt && window.matchMedia('(min-width: 1000px)').matches) {
+        inhalt.focus();
+    }
+}
 
-
+initEingaben();
+initFokus();
+initBesatzung();
+initZugauswahl();
+initAutoPdf();
+subscribeStatus(zeigeStatus);
+[renderMeldungen, renderGrunddaten, renderFahrzeuge, renderPersonen].forEach(subscribe);
+start();

@@ -1,11 +1,15 @@
-from django.urls import path, include
+from django.contrib.auth import views as auth_views
+from django.urls import path, reverse_lazy
 
 from . import views
+from .anmeldung import Anmeldung
 
 app_name = 'doku'
 urlpatterns = [
     path('', views.index, name='index'),
     path('Einsatz/all', views.get_aktive_einsaetze, name='alleEinsaetze'),
+    path('Einsatz/liste', views.einsatz_liste, name='einsatzListe'),
+    path('Einsatz/archiv/<int:jahr>', views.einsatz_archiv, name='einsatzArchiv'),
     path('Einsatz/add', views.neuer_Einsatz, name='neuerEinsatz'),
     path('Ort/<int:ort_id>', views.get_ort, name='getOrt'),
     path('Zug/<int:zug_id>', views.get_zug, name='getZug'),
@@ -31,5 +35,11 @@ urlpatterns = [
     path('training/all', views.get_aktive_trainings_einsaetze, name='alleTrainingsEinsaetze'),
     path('training/Einsatz', views.neues_Training, name='neuesTraining'),
     path('neuer_benutzer', views.neuer_benutzer, name='neuerBenutzer'),
-    path('Benutzer/', include('django.contrib.auth.urls')),
+    # Kein Passwort-Reset: dafuer waere ein Mailserver noetig, Passwoerter setzt der Admin zurueck
+    path('Benutzer/login/', Anmeldung.as_view(), name='login'),
+    path('Benutzer/logout/', auth_views.LogoutView.as_view(), name='logout'),
+    path('Benutzer/password_change/', auth_views.PasswordChangeView.as_view(
+        success_url=reverse_lazy('doku:password_change_done')), name='password_change'),
+    path('Benutzer/password_change/done/', auth_views.PasswordChangeDoneView.as_view(), name='password_change_done'),
+    path('healthz', views.healthz, name='healthz'),
 ]

@@ -31,14 +31,96 @@ Live-Synchronisation (technisch):
  - Voraussetzung ist der ASGI-Betrieb (Daphne), der im Container bereits genutzt wird.
 
 
+Zugriff und Anmeldung:
+-
+ - Eingaben sind nur nach Anmeldung möglich.
+ - Lesen ist auch ohne Anmeldung möglich, solange im Adminbereich unter
+   *Einstellungen* der Schalter "Lesen ohne Anmeldung" aktiv ist (Standard: an).
+ - Beteiligte Personen und der PDF-Export sind immer nur nach Anmeldung sichtbar.
+
+
 Installation:
 -
-1. compose.yml Datei kopieren und anpassen
-    - Alle CHANGEME Einträge durch sichere Passwörter ersetzen!
-    - Wenn aus dem Internet verfügbar: HTTPS verwenden
-2. Container mit 'docker compose up' starten
-3. IP/Domain des Servers im Browser aufrufen
-4. Im Adminbereich (/admin) können nun Orte, Züge, Fahrzeuge und Benutzer gepflegt werden
+Benötigt wird Docker mit Compose.
+
+1. `compose.yml` und `.env.example` kopieren (oder dieses Repository klonen)
+2. Konfiguration anlegen: `cp .env.example .env && chmod 600 .env`
+    - `DJANGO_SECRET` und `DB_PASSWORD` setzen, jeweils mit einem eigenen Wert aus `openssl rand -hex 32`
+    - Wenn aus dem Internet verfügbar: HTTPS verwenden (siehe unten)
+3. Container mit `docker compose up -d` starten
+4. IP/Domain des Servers im Browser aufrufen und sofort den ersten Benutzer anlegen
+    - Dieser Benutzer ist Administrator. Bis er angelegt ist, kann das jeder tun, der die Seite erreicht.
+5. Im Adminbereich (/admin) können nun Orte, Züge, Fahrzeuge und Benutzer gepflegt werden
+
+Meldungen der Anwendung (auch Fehler) stehen in `docker compose logs doku`.
+
+
+HTTPS:
+-
+In der `.env` beide Werte setzen, sonst lehnt der Server Anmeldungen und Eingaben mit Fehler 403 ab:
+
+```
+DJANGO_BEHIND_TLS_PROXY=True
+DJANGO_CSRF_TRUSTED_ORIGINS=https://elw.example.de
+```
+
+ - Mit Let's Encrypt über den mitgelieferten Traefik: `ACME_EMAIL` in der `.env` setzen und in der
+   `compose.yml` die auskommentierten HTTPS-Zeilen aktivieren. Die Domain muss aus dem Internet erreichbar sein.
+ - Mit eigenem Proxy davor: dieser muss den ursprünglichen Hostnamen weiterreichen.
+ - `DJANGO_BEHIND_TLS_PROXY` nur aktivieren, wenn alle Geräte HTTPS nutzen. Über HTTP ist dann keine Anmeldung mehr möglich.
+
+
+Update von 1.1:
+-
+1. **Backup erstellen** (siehe unten) und die alte `compose.yml` aufheben
+2. Version der Datenbank prüfen: `docker compose exec db postgres --version`
+    - Steht dort nicht 18, die angezeigte Hauptversion als `POSTGRES_VERSION` in die `.env` eintragen
+3. Neue `compose.yml` übernehmen, im selben Verzeichnis wie bisher (sonst wird eine neue, leere Datenbank angelegt)
+    - Der Dienst `static` entfällt, CSS und JavaScript liefert jetzt die Anwendung aus.
+      Wer die alte `compose.yml` behält, muss den Dienst `static` dort entfernen, sonst fehlen Design und Live-Ansicht.
+4. `.env` anlegen und die Werte aus der alten `compose.yml` übernehmen
+    - `DB_PASSWORD`: **das bisherige Passwort unverändert übernehmen.** Ein neuer Wert ändert nicht das Passwort
+      der bestehenden Datenbank, die Anwendung könnte sich dann nicht mehr verbinden.
+    - `DJANGO_SECRET`: stand dort noch `CHANGEME`, jetzt einen neuen Wert erzeugen. Alle müssen sich danach neu anmelden.
+5. `docker compose up -d --remove-orphans`
+
+Neue Passwörter müssen ab jetzt mindestens 8 Zeichen haben, bestehende bleiben gültig.
+
+
+Backup und Wiederherstellung:
+-
+Sichern:
+
+```
+docker compose exec -T db pg_dump -U doku -d doku -Fc > einsatzdoku_$(date +%F).dump
+```
+
+Wiederherstellen (**ersetzt den aktuellen Datenbestand**):
+
+```
+docker compose stop doku
+docker compose exec -T db pg_restore -U doku -d doku --clean --if-exists < einsatzdoku_JJJJ-MM-TT.dump
+docker compose start doku
+```
+
+Die Dateien enthalten personenbezogene Daten und sollten geschützt und nicht nur auf dem Server selbst liegen.
+
+
+Entwicklung:
+-
+Benötigt wird Python 3.14. Ohne weitere Angaben wird eine SQLite-Datei (`db.sqlite3`) verwendet.
+
+```
+python3 -m venv venv && . venv/bin/activate
+pip install -r requirements.txt
+export DJANGO_SECRET=entwicklung DJANGO_DEBUG=True
+python manage.py migrate
+python manage.py runserver
+```
+
+Tests: `python manage.py test --parallel`
+
+Hinweise für die Arbeit am Code (auch für KI-Werkzeuge) stehen in [AGENTS.md](AGENTS.md).
 
 Basierend auf Python Django
 

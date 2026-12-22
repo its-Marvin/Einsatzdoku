@@ -1,96 +1,242 @@
-from django.http import HttpResponse, HttpResponseRedirect, JsonResponse, HttpResponseNotAllowed, HttpResponseForbidden
-from django.urls import reverse
-from django.shortcuts import get_object_or_404, render
-from django.core import serializers
-from django.core.exceptions import PermissionDenied
-from django.http import HttpResponseServerError, StreamingHttpResponse
-from django.shortcuts import redirect
-from django.utils import timezone
-from django.utils.http import url_has_allowed_host_and_scheme
-from django.db.models import Count
 import asyncio
+import hashlib
 import json
 import os
 import time
+import uuid
 
-from django.utils.html import escape
+from asgiref.sync import sync_to_async
+from django.conf import settings
+from django.contrib.auth import login, password_validation
+from django.core import serializers
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import connection, transaction
+from django.db.models import Count, Prefetch, Q
+from django.db.models.functions import ExtractYear
+from django.http import (
+    Http404, HttpResponse, HttpResponseNotAllowed, HttpResponseNotModified, HttpResponseRedirect, JsonResponse,
+    StreamingHttpResponse,
+)
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+from django.utils.http import content_disposition_header, url_has_allowed_host_and_scheme
+from django.views.csrf import csrf_failure
+from django.views.decorators.gzip import gzip_page
+from django.views.decorators.http import condition
 
-from .models import Einstellungen, Einsatz, Meldung, Fahrzeug, Fahrzeuge, Stichwort, Ort, Person, Zug, \
-    Einsatzstellen_Notizen, ZugExtra, User, Profile, EinsatzRevision
-from .models import Einsatzstellen, Einheiten
+from .live import waechter
+from .models import (
+    Einheiten, Einsatz, EinsatzRevision, Einsatzstellen, Einsatzstellen_Notizen, Fahrzeug, Fahrzeuge, Meldung, Ort,
+    Person, Profile, Stichwort, User, Zug, ZugExtra,
+)
 from .pdf import build_einsatz_pdf
+from .zugriff import (
+    Eingabefehler, EinsatzBeendet, anmeldung_noetig, darf_lesen, einstellungen_fuer, fehlerantwort, json_fehler,
+    lesezugriff, nur_angemeldet, schreibzugriff, validierungstext, wants_json,
+)
 
-# Takt, in dem der Server nach Aenderungen schaut (Sekunden)
-SSE_POLL_INTERVAL = 1.0
 # Abstand der Keep-Alive-Kommentare, damit Proxies die Verbindung offen halten
 SSE_PING_INTERVAL = 20.0
 # Maximale Lebensdauer eines Streams; danach verbindet der Browser neu
 SSE_MAX_LIFETIME = 3600.0
 
+MAX_MELDUNG = 10000
+FREITEXT_PLZ = 0
 
+
+# ---------------------------------------------------------------------------
+# Eingaben lesen und pruefen
+# ---------------------------------------------------------------------------
+
+def _text(request, feld, bezeichnung, pflicht=False):
+    wert = request.POST.get(feld, "").strip()
+    if pflicht and not wert:
+        raise Eingabefehler(f"{bezeichnung} darf nicht leer sein.")
+    return wert
+
+
+def _ganzzahl(wert, bezeichnung):
+    # isdecimal() allein liesse auch andere Zifferschriften zu
+    if not (wert.isascii() and wert.isdecimal()):
+        raise Eingabefehler(f"{bezeichnung}: Bitte nur Ziffern eingeben.")
+    return int(wert)
+
+
+def _staerke(request, maximum):
+    """Liest Besatzung ("Zugfuehrer/Gruppenfuehrer/Mannschaft") und Atemschutz."""
+    teile = request.POST.get('Besatzung', "").replace(" ", "").split("/")
+    if len(teile) != 3:
+        raise Eingabefehler("Die Stärke muss im Format 0/1/8 angegeben werden.")
+    zf, gf, ms = (_ganzzahl(teil, "Stärke") for teil in teile)
+    agt = _ganzzahl(request.POST.get('Atemschutz', "").strip() or "0", "Atemschutz")
+    if max(zf, gf, ms, agt) > maximum:
+        raise Eingabefehler(f"Stärke und Atemschutz dürfen je Angabe höchstens {maximum} betragen.")
+    return {'Zugfuehrer': zf, 'Gruppenfuehrer': gf, 'Mannschaft': ms, 'Atemschutz': agt}
+
+
+def _ort(request):
+    """Ort (als PLZ, ersatzweise als Kurzname) und Freitext aus dem Formular."""
+    wert = request.POST.get('Ort', "").strip()
+    if not wert:
+        raise Eingabefehler("Es muss ein Ort ausgewählt werden!")
+    ort = None
+    if wert.isascii() and wert.isdecimal() and len(wert) <= 5:
+        ort = Ort.objects.filter(PLZ=int(wert)).first()
+    if ort is None:
+        treffer = list(Ort.objects.filter(Kurzname=wert)[:2])
+        if len(treffer) != 1:
+            raise Eingabefehler("Der ausgewählte Ort ist nicht (eindeutig) bekannt.")
+        ort = treffer[0]
+    if ort.PLZ != FREITEXT_PLZ:
+        return ort, None
+    freitext = _text(request, 'Freitext', "Freitext Ort")
+    if not freitext:
+        raise Eingabefehler("Das Freitext Feld muss ausgefüllt sein!")
+    return ort, freitext
+
+
+def _schluessel(request):
+    try:
+        return uuid.UUID(request.POST.get('Schluessel', ""))
+    except ValueError:
+        return None
+
+
+def _bereits_gespeichert(schluessel):
+    return schluessel is not None and Meldung.objects.filter(Schluessel=schluessel).exists()
+
+
+def _speichern(objekt, **kwargs):
+    """Speichert erst nach Pruefung aller Feldregeln (Laenge, Wertebereich)."""
+    fremdschluessel = {f.name for f in objekt._meta.fields if f.is_relation}
+    try:
+        objekt.clean_fields(exclude=fremdschluessel)
+    except ValidationError as fehler:
+        raise Eingabefehler(validierungstext(fehler)) from fehler
+    objekt.save(**kwargs)
+    return objekt
+
+
+def _gesperrt(einsatz_id):
+    """Einsatz mit Zeilensperre.
+
+    Alle Schreibzugriffe auf einen Einsatz laufen dadurch nacheinander: keine
+    doppelten Fahrzeuge, keine Meldung nach Einsatzende.
+    """
+    return get_object_or_404(Einsatz.objects.select_for_update(), pk=einsatz_id)
+
+
+def _offen(einsatz_id):
+    einsatz = _gesperrt(einsatz_id)
+    if einsatz.Ende:
+        raise EinsatzBeendet
+    return einsatz
+
+
+def _gespeichert(request, einsatz_id, ziel=None):
+    """Erfolgsantwort: JSON fuer fetch, sonst klassischer Redirect."""
+    if wants_json(request):
+        return JsonResponse({'ok': True, 'version': EinsatzRevision.get_version(einsatz_id)})
+    return HttpResponseRedirect(ziel or reverse('doku:einsatz', args=[einsatz_id]))
+
+
+# ---------------------------------------------------------------------------
+# Uebersicht
+# ---------------------------------------------------------------------------
+
+def _aktive_einsaetze(training):
+    return Einsatz.objects.filter(Ende=None, Training=training).select_related('Ort', 'Stichwort').order_by('-Nummer')
+
+
+def _einsatz_kurz(einsatz):
+    return {
+        'nummer': einsatz.Nummer,
+        'extNummer': einsatz.extNummer,
+        'adresse': einsatz.Adresse,
+        'ort': einsatz.OrtFrei or einsatz.Ort.Langname,
+        'stichwort': einsatz.Stichwort_id,
+        'start': _iso(einsatz.Erstellt),
+        'ende': _iso(einsatz.Ende),
+    }
+
+
+def _json_mit_etag(request, daten):
+    """JSON-Antwort, die bei unveraendertem Inhalt nur aus einem 304 besteht."""
+    inhalt = json.dumps(daten, ensure_ascii=False).encode()
+    etag = '"' + hashlib.sha256(inhalt).hexdigest()[:32] + '"'
+    bekannt = [e.strip().removeprefix('W/') for e in request.headers.get('If-None-Match', '').split(',')]
+    antwort = HttpResponseNotModified() if etag in bekannt \
+        else HttpResponse(inhalt, content_type='application/json')
+    antwort['ETag'] = etag
+    antwort['Cache-Control'] = 'private, no-cache'
+    return antwort
+
+
+def _uebersicht(request, training):
+    # Nur die PLZ ist das Suchkriterium: Name und Kuerzel darf der Admin aendern
+    Ort.objects.get_or_create(PLZ=FREITEXT_PLZ, defaults={'Kurzname': "ZZZ", 'Langname': "Freitext"})
+    return render(request, 'doku/index.html', {
+        'training': training,
+        'aktive_Einsaetze': _aktive_einsaetze(training),
+        'alle_Stichworte': Stichwort.objects.order_by('Kurzname'),
+        'alle_Orte': Ort.objects.order_by('Kurzname', 'PLZ'),
+        'first_run': not training and not User.objects.exists(),
+    })
+
+
+@lesezugriff
 def index(request):
-    Ort.objects.get_or_create(PLZ=0, Kurzname="ZZZ", Langname="Freitext")
-    einstellungen = Einstellungen.objects.get_or_create(pk=1)[0]
-    alle_Einsaetze = Einsatz.objects.filter(Training=False).order_by('-Nummer')
-    alle_Stichworte = Stichwort.objects.order_by('Kurzname')
-    alle_Orte = Ort.objects.order_by('Kurzname')
-    autor = request.user if request.user.is_authenticated else None
-    jahre = []
-    for einsatz in alle_Einsaetze:
-        if einsatz.Ende:
-            if einsatz.getYear() not in jahre:
-                jahre.append(einsatz.getYear())
-    first_run = False
-    if len(User.objects.all()) == 0:
-        first_run = True
-    context = {
-        'training': False,
-        'einstellungen': einstellungen,
-        'autor': autor,
-        'alle_Einsaetze': alle_Einsaetze,
-        'alle_Stichworte': alle_Stichworte,
-        'alle_Orte': alle_Orte,
-        'jahre': sorted(jahre, reverse=True),
-        'first_run': first_run,
-    }
-    return render(request, 'doku/index.html', context)
+    return _uebersicht(request, training=False)
 
 
-def get_aktive_einsaetze(request):
-    alle_einsaetze = Einsatz.objects.filter(Training=False).order_by('-Nummer')
-    data = serializers.serialize('json', alle_einsaetze)
-    return JsonResponse(data, safe=False)
-
-
-def get_aktive_trainings_einsaetze(request):
-    alle_einsaetze = Einsatz.objects.filter(Training=True).order_by('-Nummer')
-    data = serializers.serialize('json', alle_einsaetze)
-    return JsonResponse(data, safe=False)
-
-
+@lesezugriff
 def index_training(request):
-    Ort.objects.get_or_create(PLZ=0, Kurzname="ZZZ", Langname="Freitext")
-    einstellungen = Einstellungen.objects.get_or_create(pk=1)[0]
-    alle_Einsaetze = Einsatz.objects.filter(Training=True).order_by('-Nummer')
-    alle_Stichworte = Stichwort.objects.order_by('Kurzname')
-    alle_Orte = Ort.objects.order_by('Kurzname')
-    autor = request.user if request.user.is_authenticated else None
-    jahre = []
-    for einsatz in alle_Einsaetze:
-        if einsatz.Ende:
-            if einsatz.getYear() not in jahre:
-                jahre.append(einsatz.getYear())
-    context = {
-        'training': True,
-        'einstellungen': einstellungen,
-        'autor': autor,
-        'alle_Einsaetze': alle_Einsaetze,
-        'alle_Stichworte': alle_Stichworte,
-        'alle_Orte': alle_Orte,
-        'jahre': sorted(jahre, reverse=True),
-    }
-    return render(request, 'doku/index.html', context)
+    return _uebersicht(request, training=True)
 
+
+@gzip_page
+@lesezugriff
+def einsatz_liste(request):
+    """Laufende Einsaetze und die Jahre, zu denen es beendete Einsaetze gibt."""
+    training = request.GET.get('training') == '1'
+    jahre = Einsatz.objects.filter(Training=training, Ende__isnull=False) \
+        .annotate(Jahr=ExtractYear('Erstellt')).values_list('Jahr', flat=True).distinct()
+    return _json_mit_etag(request, {
+        'aktiv': [_einsatz_kurz(e) for e in _aktive_einsaetze(training).order_by('Nummer')],
+        'jahre': sorted(jahre, reverse=True),
+    })
+
+
+@gzip_page
+@lesezugriff
+def einsatz_archiv(request, jahr):
+    """Beendete Einsaetze eines Jahres, neueste zuerst."""
+    einsaetze = Einsatz.objects.filter(Training=request.GET.get('training') == '1', Ende__isnull=False) \
+        .annotate(Jahr=ExtractYear('Erstellt')).filter(Jahr=jahr) \
+        .select_related('Ort').order_by('-Nummer')
+    return _json_mit_etag(request, {'einsaetze': [_einsatz_kurz(e) for e in einsaetze]})
+
+
+@lesezugriff
+def get_aktive_einsaetze(request):
+    return _alle_einsaetze(training=False)
+
+
+@lesezugriff
+def get_aktive_trainings_einsaetze(request):
+    return _alle_einsaetze(training=True)
+
+
+def _alle_einsaetze(training):
+    """Vollstaendiger Export; nur noch fuer externe Abnehmer, nicht fuer die Oberflaeche."""
+    einsaetze = Einsatz.objects.filter(Training=training).order_by('-Nummer')
+    return JsonResponse(serializers.serialize('json', einsaetze), safe=False)
+
+
+# ---------------------------------------------------------------------------
+# Einsatzansicht
+# ---------------------------------------------------------------------------
 
 def zug_fuer_ort(ort):
     """Ermittelt den Zug, der zu einem Einsatzort gehoert.
@@ -99,7 +245,7 @@ def zug_fuer_ort(ort):
     Sonder-Ort "Freitext" (PLZ 0) gibt es keinen zugehoerigen Zug, damit die
     Meldungserfassung dann ohne Vorauswahl startet.
     """
-    if ort is None or ort.PLZ == 0:
+    if ort is None or ort.PLZ == FREITEXT_PLZ:
         return None
     zug_id = Fahrzeuge.objects.filter(Ort=ort).values('Zug') \
         .annotate(anzahl=Count('Zug')).order_by('-anzahl', 'Zug') \
@@ -109,354 +255,310 @@ def zug_fuer_ort(ort):
     return Zug.objects.filter(pk=zug_id).first()
 
 
+def _einsatz_lesen(einsatz_id):
+    return get_object_or_404(Einsatz.objects.select_related('Ort', 'Stichwort'), pk=einsatz_id)
+
+
+def _meldungen(einsatz_id):
+    return Meldung.objects.filter(Einsatz=einsatz_id).select_related('Autor', 'Zug').order_by('-Erstellt', '-pk')
+
+
+def _eingesetzte_fahrzeuge(einsatz_id):
+    return Fahrzeug.objects.filter(Einsatz=einsatz_id).select_related('Name__Zug', 'Name__Ort') \
+        .order_by('Name__Zug', 'Name__Ort__Langname', 'Name__Funkname')
+
+
+def _personen(request, einsatz_id):
+    """Personenbezogene Daten gibt es nur fuer angemeldete Benutzer."""
+    if not request.user.is_authenticated:
+        return Person.objects.none()
+    return Person.objects.filter(Einsatz=einsatz_id).order_by('Nachname', 'Vorname', 'pk')
+
+
+@lesezugriff
 def einsatz(request, einsatz_id):
-    einstellungen = Einstellungen.objects.get_or_create(pk=1)[0]
-    try:
-        einsatz = Einsatz.objects.filter(Nummer=einsatz_id)[0]
-    except:
-        einsatz = None
-    aktive_Einsaetze = Einsatz.objects.filter(Ende=None).filter(Training=einsatz.Training).order_by('-Nummer')
-    alle_Meldungen = Meldung.objects.order_by('-Erstellt', '-pk').filter(Einsatz=einsatz_id)
-    eingesetzte_Fahrzeuge = Fahrzeug.objects.filter(Einsatz=einsatz_id).order_by('Name__Zug', 'Name__Ort__Langname',
-                                                                                 'Name__Funkname')
-    alle_Personen = Person.objects.filter(Einsatz=einsatz_id)
-    alle_Fahrzeuge = Fahrzeuge.objects.filter()
-    alle_Zuege = Zug.objects.filter()
-    autor = request.user if request.user.is_authenticated else None
-    auto_pdf_export = request.GET.get('auto_pdf', '0') == '1'
-    vorgabe_zug = zug_fuer_ort(einsatz.Ort if einsatz else None)
-    context = {
+    einsatz = _einsatz_lesen(einsatz_id)
+    return render(request, 'doku/einsatz.html', {
         'training': einsatz.Training,
-        'einstellungen': einstellungen,
-        'autor': autor,
         'einsatz': einsatz,
-        'auto_pdf_export': auto_pdf_export,
-        'aktive_Einsaetze': aktive_Einsaetze,
-        'alle_Meldungen': alle_Meldungen,
-        'eingesetzte_Fahrzeuge': eingesetzte_Fahrzeuge,
-        'alle_Fahrzeuge': alle_Fahrzeuge,
-        'alle_Personen': alle_Personen,
-        'alle_Zuege': alle_Zuege,
-        'vorgabe_zug': vorgabe_zug,
-    }
-    return render(request, 'doku/einsatz.html', context)
+        'bearbeitbar': request.user.is_authenticated and not einsatz.Ende,
+        'auto_pdf_export': request.user.is_authenticated and request.GET.get('auto_pdf') == '1',
+        'aktive_Einsaetze': _aktive_einsaetze(einsatz.Training),
+        'alle_Meldungen': _meldungen(einsatz_id),
+        'eingesetzte_Fahrzeuge': _eingesetzte_fahrzeuge(einsatz_id),
+        'alle_Fahrzeuge': Fahrzeuge.objects.select_related('Ort').order_by('Funkname'),
+        'alle_Personen': _personen(request, einsatz_id),
+        'alle_Zuege': Zug.objects.order_by('pk'),
+        'vorgabe_zug': zug_fuer_ort(einsatz.Ort),
+    })
 
 
-def oel_einsatzstelle_notiz(request, einsatz_id, einsatzstelle_id):
-    if request.method == "POST":
-        if not request.user.is_authenticated:
-            return HttpResponseForbidden()
-        try:
-            error = ""
-            einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-            einsatzstelle = get_object_or_404(Einsatzstellen, pk=einsatzstelle_id)
-            notiztext = escape(request.POST.get('Notiz', "Fehler!").strip())
-            if notiztext != "":
-                notiz = Einsatzstellen_Notizen(Einsatzstelle=einsatzstelle, Notiz=notiztext, Einsatz=einsatz)
-                notiz.save()
-            else:
-                error = "Notiz darf nicht leer sein."
-        except Exception:
-            error = "Fehler beim Anlegen einer neuen Notiz."
-        return HttpResponseRedirect(reverse('doku:oel', args=[einsatz_id]))
+@schreibzugriff
+def neuer_Einsatz(request):
+    return _einsatz_anlegen(request, training=False)
+
+
+@schreibzugriff
+def neues_Training(request):
+    return _einsatz_anlegen(request, training=True)
+
+
+def _einsatz_anlegen(request, training):
+    ort, freitext = _ort(request)
+    stichwort = Stichwort.objects.filter(pk=request.POST.get('Stichwort', "")).first()
+    if stichwort is None:
+        raise Eingabefehler("Es muss ein Alarmstichwort ausgewählt werden!")
+    neu = _speichern(Einsatz(Stichwort=stichwort, Adresse=_text(request, 'Adresse', "Adresse"),
+                             Ort=ort, OrtFrei=freitext, Training=training))
+    ziel = reverse('doku:einsatz', args=[neu.pk])
+    if wants_json(request):
+        return JsonResponse({'ok': True, 'redirect': ziel})
+    return HttpResponseRedirect(ziel)
+
+
+def _grunddatum_setzen(request, einsatz_id, feld, wert):
+    """Aendert genau ein Feld, damit gleichzeitige Aenderungen erhalten bleiben."""
+    einsatz = _gesperrt(einsatz_id)
+    # Nach Einsatzende duerfen nur noch Luecken gefuellt werden
+    if einsatz.Ende and getattr(einsatz, feld) not in (None, ""):
+        raise EinsatzBeendet
+    setattr(einsatz, feld, wert)
+    _speichern(einsatz, update_fields=[feld])
+    return _gespeichert(request, einsatz_id)
+
+
+@schreibzugriff
+def einsatznummer(request, einsatz_id):
+    eingabe = _text(request, 'extENr', "Einsatznummer")
+    if len(eingabe) > 18:
+        raise Eingabefehler("Die Einsatznummer darf höchstens 18 Stellen haben.")
+    return _grunddatum_setzen(request, einsatz_id, 'extNummer',
+                              _ganzzahl(eingabe, "Einsatznummer") if eingabe else None)
+
+
+@schreibzugriff
+def einsatzleiter(request, einsatz_id):
+    return _grunddatum_setzen(request, einsatz_id, 'Einsatzleiter', _text(request, 'einsatzleiter', "Einsatzleiter"))
+
+
+@schreibzugriff
+def adresse(request, einsatz_id):
+    return _grunddatum_setzen(request, einsatz_id, 'Adresse', _text(request, 'adresse', "Adresse"))
+
+
+@schreibzugriff
+def neue_Meldung(request, einsatz_id):
+    einsatz = _gesperrt(einsatz_id)
+    schluessel = _schluessel(request)
+    # Vor der Ende-Pruefung: eine Wiederholung nach verlorener Antwort ist kein Fehler
+    if _bereits_gespeichert(schluessel):
+        return _gespeichert(request, einsatz_id)
+    if einsatz.Ende:
+        raise EinsatzBeendet
+    inhalt = _text(request, 'Inhalt', "Die Meldung", pflicht=True)
+    if len(inhalt) > MAX_MELDUNG:
+        raise Eingabefehler(f"Die Meldung darf höchstens {MAX_MELDUNG} Zeichen lang sein.")
+    # Das Formular sendet den Zug als "Name: "; der Name bleibt Teil des Textes
+    zug_name = request.POST.get('Zug', "").strip().removesuffix(":")
+    zug = Zug.objects.filter(Name=zug_name).order_by('pk').first() if zug_name else None
+    if zug_name:
+        inhalt = f"{zug_name}: {inhalt}"
+    _speichern(Meldung(Inhalt=inhalt, Wichtig='Wichtig' in request.POST, Einsatz=einsatz, Autor=request.user,
+                       Zug=zug, Schluessel=schluessel))
+    return _gespeichert(request, einsatz_id)
+
+
+@schreibzugriff
+def neue_Person(request, einsatz_id):
+    einsatz = _offen(einsatz_id)
+    nachname = _text(request, 'Nachname', "Nachname", pflicht=True)
+    vorname = _text(request, 'Vorname', "Vorname", pflicht=True)
+    rolle = _text(request, 'Rolle', "Rolle", pflicht=True)
+    person = Person.objects.filter(Einsatz=einsatz, Nachname=nachname, Vorname=vorname).order_by('pk').first() \
+        or Person(Einsatz=einsatz, Nachname=nachname, Vorname=vorname)
+    person.Rolle = rolle
+    person.Notizen = _text(request, 'Notizen', "Notizen")
+    _speichern(person)
+    return _gespeichert(request, einsatz_id)
+
+
+@schreibzugriff
+def neues_Fahrzeug(request, einsatz_id):
+    einsatz = _offen(einsatz_id)
+    stammdaten = Fahrzeuge.objects.filter(pk=request.POST.get('Name', "")).first()
+    if stammdaten is None:
+        raise Eingabefehler("Das ausgewählte Fahrzeug ist nicht bekannt.")
+    staerke = _staerke(request, maximum=9)
+    fahrzeug = Fahrzeug.objects.filter(Einsatz=einsatz, Name=stammdaten).order_by('pk').first() \
+        or Fahrzeug(Einsatz=einsatz, Name=stammdaten, Autor=request.user)
+    for feld, wert in staerke.items():
+        setattr(fahrzeug, feld, wert)
+    _speichern(fahrzeug)
+    return _gespeichert(request, einsatz_id)
+
+
+@schreibzugriff
+def add_extra_zug(request, einsatz_id):
+    einsatz = _offen(einsatz_id)
+    name = _text(request, 'Name', "Name", pflicht=True)
+    if name.lower() == "gesamt":
+        raise Eingabefehler("\"Gesamt\" ist für die Summe reserviert. Bitte einen anderen Namen wählen.")
+    staerke = _staerke(request, maximum=999)
+    zug = ZugExtra.objects.filter(Einsatz=einsatz, Name=name).order_by('pk').first() \
+        or ZugExtra(Einsatz=einsatz, Name=name)
+    for feld, wert in staerke.items():
+        setattr(zug, feld, wert)
+    _speichern(zug)
+    return _gespeichert(request, einsatz_id)
+
+
+@schreibzugriff
+def einsatzende(request, einsatz_id):
+    einsatz = _gesperrt(einsatz_id)
+    # Ein zweiter Klick (oder ein zweites Geraet) darf das Ende nicht verschieben
+    if not einsatz.Ende:
+        einsatz.Ende = timezone.now()
+        einsatz.save(update_fields=['Ende'])
+    ziel = reverse('doku:einsatz', args=[einsatz.Nummer]) + '?auto_pdf=1'
+    if wants_json(request):
+        return JsonResponse({'ok': True, 'version': EinsatzRevision.get_version(einsatz.Nummer), 'redirect': ziel})
+    return HttpResponseRedirect(ziel)
+
+
+# ---------------------------------------------------------------------------
+# Oertliche Einsatzleitung (OEL)
+# ---------------------------------------------------------------------------
+
+def _automatische_meldung(request, einsatz, inhalt, schluessel=None):
+    Meldung.objects.create(Inhalt=inhalt, Einsatz=einsatz, Autor=request.user, Schluessel=schluessel)
+
+
+def _stellenname(stelle):
+    return f"\"{stelle.Name}, {stelle.OrtFrei or stelle.Ort.Langname}\""
+
+
+def _oel_objekt(modell, einsatz, pk, fehler):
+    """Holt ein Objekt, das zu genau diesem Einsatz gehoeren muss."""
+    objekt = modell.objects.filter(Einsatz=einsatz, pk=int(pk)).first() if pk.isascii() and pk.isdecimal() else None
+    if objekt is None:
+        raise Eingabefehler(fehler)
+    return objekt
+
+
+def _neue_einsatzstelle(request, einsatz):
+    schluessel = _schluessel(request)
+    if _bereits_gespeichert(schluessel):
+        return
+    name = _text(request, 'Name', "Der Name", pflicht=True)
+    ort, freitext = _ort(request)
+    stelle = _speichern(Einsatzstellen(Einsatz=einsatz, Ort=ort, OrtFrei=freitext, Name=name))
+    anmerkungen = _text(request, 'Anmerkungen', "Anmerkungen")
+    if anmerkungen:
+        Einsatzstellen_Notizen.objects.create(Einsatz=einsatz, Einsatzstelle=stelle, Notiz=anmerkungen)
+    _automatische_meldung(request, einsatz, f"Neue Einsatzstelle: {_stellenname(stelle)}", schluessel)
+
+
+def _einsatzstelle_bearbeiten(request, einsatz):
+    stelle = _oel_objekt(Einsatzstellen, einsatz, request.POST['Einsatzstelle'],
+                         "Die Einsatzstelle gehört nicht zu diesem Einsatz.")
+    if 'DONE' in request.POST:
+        if stelle.Einheit is None:
+            raise Eingabefehler("Die Einsatzstelle ist noch keiner Einheit zugewiesen.")
+        if stelle.Abgeschlossen:
+            return
+        stelle.Abgeschlossen = timezone.now()
+        stelle.save(update_fields=['Abgeschlossen'])
+        _automatische_meldung(request, einsatz,
+                              f"Einsatzstelle {_stellenname(stelle)} abgearbeitet von \"{stelle.Einheit.Name}\"")
+    elif 'Einheit' in request.POST:
+        einheit = _oel_objekt(Einheiten, einsatz, request.POST['Einheit'],
+                              "Die Einheit gehört nicht zu diesem Einsatz.")
+        if stelle.Einheit == einheit:
+            return
+        if stelle.Einheit is not None:
+            raise Eingabefehler(f"Die Einsatzstelle wurde bereits von \"{stelle.Einheit.Name}\" übernommen.")
+        stelle.Einheit = einheit
+        stelle.Zugewiesen = timezone.now()
+        stelle.save(update_fields=['Einheit', 'Zugewiesen'])
+        _automatische_meldung(request, einsatz,
+                              f"Einsatzstelle {_stellenname(stelle)} übernommen von \"{einheit.Name}\"")
     else:
-        return HttpResponseRedirect(reverse('doku:oel', args=[einsatz_id]))
+        raise Eingabefehler("Unbekannte Aktion.")
+
+
+def _neue_einheit(request, einsatz):
+    name = _text(request, 'Name', "Der Name", pflicht=True)
+    if not Einheiten.objects.filter(Einsatz=einsatz, Name=name).exists():
+        _speichern(Einheiten(Einsatz=einsatz, Name=name))
 
 
 def oel(request, einsatz_id):
-    if request.method == "GET":
-        return oel_response(request, einsatz_id)
-    elif request.method == "POST":
-        if not request.user.is_authenticated:
-            return HttpResponseForbidden()
-        error = None
-        ortFrei = None
-        autor = request.user if request.user.is_authenticated else None
-        try:
-            einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-            if 'Name' not in request.POST or request.POST['Name'] == "":
-                if 'Einsatzstelle' not in request.POST:
-                    raise Exception("Es muss ein Name eingegeben werden!")
-            name = request.POST.get('Name', "")
+    if request.method in ('GET', 'HEAD'):
+        return _oel_ansicht(request, einsatz_id)
+    if request.method == 'POST':
+        return _oel_aktion(request, einsatz_id)
+    return HttpResponseNotAllowed(['GET', 'HEAD', 'POST'])
+
+
+@schreibzugriff
+def _oel_aktion(request, einsatz_id):
+    try:
+        # Eigener Savepoint: im Fehlerfall wird die Ansicht noch gerendert
+        with transaction.atomic():
+            einsatz = _offen(einsatz_id)
             if 'neueEinsatzstelle' in request.POST:
-                if 'Ort' not in request.POST:
-                    raise Exception("Es muss ein Ort ausgewählt werden!")
-                ort = get_object_or_404(Ort, Kurzname=request.POST['Ort'])
-                if ort.Kurzname == "ZZZ":
-                    ortFrei = escape(request.POST.get('Freitext', ""))
-                    if not ortFrei:
-                        raise Exception("Das Freitext Feld muss ausgefüllt sein!")
-                anmerkungen = escape(request.POST.get('Anmerkungen', "").strip())
-                e = Einsatzstellen(Ort=ort, OrtFrei=ortFrei, Einsatz=einsatz, Name=name)
-                e.save()
-                if anmerkungen != "":
-                    notiz = Einsatzstellen_Notizen(Einsatz=einsatz, Notiz=anmerkungen, Einsatzstelle=e)
-                    notiz.save()
-                e_ort = ortFrei if ortFrei else ort.Langname
-                inhalt = "Neue Einsatzstelle: \"" + name + ", " + e_ort + "\""
-                m = Meldung(Inhalt=inhalt, Wichtig=False, Einsatz=einsatz, Autor=autor, Zug=None)
-                m.save()
+                _neue_einsatzstelle(request, einsatz)
             elif 'Einsatzstelle' in request.POST:
-                e = Einsatzstellen.objects.filter(pk=request.POST['Einsatzstelle'])[0]
-                if 'DONE' in request.POST:
-                    e.Abgeschlossen = timezone.now()
-                    e_ort = e.OrtFrei if e.OrtFrei else e.Ort.Langname
-                    inhalt = "Einsatzstelle \"" + e.Name + ", " + e_ort + "\" abgearbeitet von \"" + e.Einheit.Name + "\""
-                    m = Meldung(Inhalt=inhalt, Wichtig=False, Einsatz=einsatz, Autor=autor, Zug=None)
-                    m.save()
-                elif 'Einheit' in request.POST:
-                    e.Einheit = Einheiten.objects.filter(pk=request.POST['Einheit'])[0]
-                    e.Zugewiesen = timezone.now()
-                    e_ort = e.OrtFrei if e.OrtFrei else e.Ort.Langname
-                    inhalt = "Einsatzstelle \"" + e.Name + ", " + e_ort + "\" übernommen von \"" + e.Einheit.Name + "\""
-                    m = Meldung(Inhalt=inhalt, Wichtig=False, Einsatz=einsatz, Autor=autor, Zug=None)
-                    m.save()
-                elif 'Anmerkungen' in request.POST:
-                    e.Anmerkungen = request.POST['Anmerkungen']
+                _einsatzstelle_bearbeiten(request, einsatz)
             else:
-                if Einheiten.objects.filter(Name=name).filter(Einsatz=einsatz).count() == 0:
-                    e = Einheiten(Name=name, Einsatz=einsatz)
-                else:
-                    e = Einheiten.objects.filter(Name=name).filter(Einsatz=einsatz)[0]
-            e.save()
-        except Exception as err:
-            error = str(err)
-        return oel_response(request, einsatz_id, error)
-    else:
-        return HttpResponseNotAllowed(['GET', 'POST'])
+                _neue_einheit(request, einsatz)
+    except Eingabefehler as fehler:
+        if wants_json(request):
+            raise
+        return _oel_rendern(request, einsatz_id, str(fehler))
+    return _gespeichert(request, einsatz_id, reverse('doku:oel', args=[einsatz_id]))
 
 
-def oel_response(request, einsatz_id, error=None):
-    einstellungen = Einstellungen.objects.get_or_create(pk=1)[0]
-    try:
-        einsatz = Einsatz.objects.filter(Nummer=einsatz_id)[0]
-    except:
-        einsatz = None
-    aktive_Einsaetze = Einsatz.objects.filter(Ende=None).filter(Training=einsatz.Training).order_by('-Nummer')
-    autor = request.user if request.user.is_authenticated else None
-    einsatzstellen = Einsatzstellen.objects.filter(Einsatz=einsatz_id)
-    einheiten = Einheiten.objects.filter(Einsatz=einsatz_id)
-    alle_Orte = Ort.objects.order_by('Kurzname')
-    notizen = Einsatzstellen_Notizen.objects.filter(Einsatz=einsatz_id)
-    context = {
+@lesezugriff
+def _oel_ansicht(request, einsatz_id):
+    return _oel_rendern(request, einsatz_id)
+
+
+def _oel_rendern(request, einsatz_id, error=None):
+    einsatz = _einsatz_lesen(einsatz_id)
+    stellen = list(
+        Einsatzstellen.objects.filter(Einsatz=einsatz).select_related('Ort', 'Einheit').prefetch_related(
+            Prefetch('einsatzstellen_notizen_set', to_attr='notizen_liste',
+                     queryset=Einsatzstellen_Notizen.objects.order_by('Erfasst', 'pk'))))
+    return render(request, 'doku/oel.html', {
         'training': einsatz.Training,
-        'einstellungen': einstellungen,
-        'autor': autor,
         'einsatz': einsatz,
-        'aktive_Einsaetze': aktive_Einsaetze,
-        'einsatzstellen': einsatzstellen,
-        'einheiten': einheiten,
-        'alle_Orte': alle_Orte,
-        'notizen': notizen,
+        'bearbeitbar': request.user.is_authenticated and not einsatz.Ende,
+        'aktive_Einsaetze': _aktive_einsaetze(einsatz.Training),
+        'offen': [s for s in stellen if s.Einheit is None],
+        'in_arbeit': [s for s in stellen if s.Einheit and not s.Abgeschlossen],
+        'abgeschlossen': [s for s in stellen if s.Einheit and s.Abgeschlossen],
+        'einheiten': Einheiten.objects.filter(Einsatz=einsatz).order_by('Name').annotate(
+            offene_stellen=Count('einsatzstellen', filter=Q(einsatzstellen__Abgeschlossen=None))),
+        'alle_Orte': Ort.objects.order_by('Kurzname', 'PLZ'),
         'error': error,
-    }
-    return render(request, 'doku/oel.html', context)
+        'eingaben': request.POST.dict() if error else {},
+    })
 
 
-def get_icons():
-    icons = []
-    for icon in os.listdir("doku/static/doku/icons"):
-        try:
-            order = int(icon.split("_")[0])
-            name = icon.split("_", 1)[1].split(".")[0]
-        except:
-            order = 999
-            try:
-                name = icon.split(".")[0]
-            except:
-                name = icon
-        icons.append({
-            'path': icon,
-            'name': name,
-            'order': order
-        })
-    icons.sort(key=lambda i: (i['order'], i['name']))
-    return icons
+@schreibzugriff
+def _notiz_anlegen(request, einsatz_id, einsatzstelle_id):
+    einsatz = _offen(einsatz_id)
+    stelle = get_object_or_404(Einsatzstellen, pk=einsatzstelle_id, Einsatz=einsatz)
+    Einsatzstellen_Notizen.objects.create(Einsatz=einsatz, Einsatzstelle=stelle,
+                                          Notiz=_text(request, 'Notiz', "Die Notiz", pflicht=True))
+    return _gespeichert(request, einsatz_id, reverse('doku:oel', args=[einsatz_id]))
 
 
-def neuer_Einsatz(request):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    try:
-        ort = get_object_or_404(Ort, Kurzname=request.POST['Ort'])
-        stichwort = get_object_or_404(Stichwort, Kurzname=request.POST['Stichwort'])
-        ort_frei = request.POST.get('Freitext', "")
-        adresse = request.POST['Adresse']
-    except:
-        return HttpResponse("<h1>Fehler bei der Verarbeitung</h1><h2>Ungültige Daten für die Einsatzanlage</h2>")
-    else:
-        e = Einsatz(Stichwort=stichwort, Adresse=adresse, Ort=ort, OrtFrei=ort_frei)
-        e.save()
-        return HttpResponseRedirect(reverse('doku:einsatz', args=[e.pk]))
-
-
-def neues_Training(request):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    try:
-        ort = get_object_or_404(Ort, Kurzname=request.POST['Ort'])
-        stichwort = get_object_or_404(Stichwort, Kurzname=request.POST['Stichwort'])
-        ort_frei = request.POST.get('Freitext', "")
-        adresse = request.POST['Adresse']
-    except:
-        return HttpResponse("<h1>Fehler bei der Verarbeitung</h1><h2>Ungültige Daten für die Einsatzanlage</h2>")
-    else:
-        e = Einsatz(Stichwort=stichwort, Adresse=adresse, Ort=ort, OrtFrei=ort_frei, Training=True)
-        e.save()
-        return HttpResponseRedirect(reverse('doku:einsatz', args=[e.pk]))
-
-
-def einsatznummer(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    try:
-        einsatz.extNummer = int(request.POST['extENr'])
-        einsatz.save()
-    except:
-        return HttpResponseServerError()
-    return HttpResponse("Success")
-
-
-def einsatzleiter(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    try:
-        einsatz.Einsatzleiter = request.POST['einsatzleiter']
-        einsatz.save()
-    except:
-        return HttpResponseServerError()
-    return HttpResponse("Success")
-
-
-def adresse(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    try:
-        einsatz.Adresse = request.POST['adresse']
-        einsatz.save()
-    except:
-        return HttpResponseServerError()
-    return HttpResponse("Success")
-
-
-def neue_Meldung(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    if einsatz.Ende:
-        raise PermissionDenied
-    try:
-        if request.POST.get('Zug') is None:
-            inhalt = ""
-        else:
-            inhalt = request.POST['Zug']
-        inhalt += request.POST['Inhalt']
-    except Exception:
-        return _state_antwort(request, einsatz_id, fehler="Meldung konnte nicht gelesen werden.", status=400)
-    else:
-        try:
-            zug = request.POST.get('Zug', None)[:-2]
-            zug = Zug.objects.get(Name=zug)
-        except:
-            zug = None
-        if request.POST.get('Wichtig') is None:
-            wichtig = False
-        else:
-            wichtig = True
-        # Neue Meldung anlegen
-        m = Meldung(Inhalt=inhalt, Wichtig=wichtig, Einsatz=einsatz, Autor=request.user, Zug=zug)
-        m.save()
-        return _state_antwort(request, einsatz_id)
-
-
-def neue_Person(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    if einsatz.Ende:
-        raise PermissionDenied
-    try:
-        nachname = request.POST['Nachname']
-        vorname = request.POST['Vorname']
-        rolle = request.POST['Rolle']
-        notizen = request.POST['Notizen']
-    except Exception:
-        return _state_antwort(request, einsatz_id, fehler="Person konnte nicht gelesen werden.", status=400)
-    else:
-        try:
-            p = Person.objects.filter(Einsatz=einsatz).filter(Nachname=nachname).filter(Vorname=vorname)[0]
-            p.Notizen = notizen
-        except:
-            p = Person(Nachname=nachname, Vorname=vorname, Rolle=rolle, Notizen=notizen, Einsatz=einsatz)
-        p.save()
-        return _state_antwort(request, einsatz_id)
-
-
-def neues_Fahrzeug(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    if einsatz.Ende:
-        raise PermissionDenied
-    try:
-        name = get_object_or_404(Fahrzeuge, pk=request.POST['Name'])
-        besatzung = request.POST['Besatzung']
-        zugfuehrer = int(besatzung.split("/")[0])
-        gruppenfuehrer = int(besatzung.split("/")[1])
-        mannschaft = int(besatzung.split("/")[2])
-        atemschutz = request.POST.get('Atemschutz', 0)
-        if atemschutz == "":
-            atemschutz = 0
-    except Exception:
-        return _state_antwort(request, einsatz_id, fehler="Ungueltige Fahrzeug- oder Staerkeangabe.", status=400)
-    else:
-        try:
-            f = Fahrzeug.objects.filter(Einsatz=einsatz).filter(Name=name)[0]
-            f.Zugfuehrer = zugfuehrer
-            f.Gruppenfuehrer = gruppenfuehrer
-            f.Mannschaft = mannschaft
-            f.Atemschutz = atemschutz
-        except:
-            f = Fahrzeug(Name=name, Zugfuehrer=zugfuehrer, Gruppenfuehrer=gruppenfuehrer, Mannschaft=mannschaft,
-                         Atemschutz=atemschutz, Einsatz=einsatz, Autor=request.user)
-        f.save()
-        return _state_antwort(request, einsatz_id)
-
-
-def einsatzende(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    autor = request.user if request.user.is_authenticated else None
-    try:
-        einsatz = Einsatz.objects.filter(Nummer=einsatz_id)[0]
-    except:
-        einsatz = None
-    else:
-        if autor:
-            einsatz.Ende = timezone.now()
-            einsatz.save()
-            ziel = reverse('doku:einsatz', args=[einsatz.Nummer]) + '?auto_pdf=1'
-            if _wants_json(request):
-                return JsonResponse({
-                    'ok': True,
-                    'version': EinsatzRevision.get_version(einsatz.Nummer),
-                    'redirect': ziel,
-                })
-            return HttpResponseRedirect(ziel)
-    if _wants_json(request):
-        return JsonResponse({'ok': False, 'error': 'Einsatz nicht gefunden.'}, status=404)
-    return HttpResponseRedirect(reverse('doku:index'))
-
-
-def meldung(request, einsatz_id):
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    lastID = request.GET.get('lastID', 0)
-    neueMeldungen = serializers.serialize("json", Meldung.objects.select_related().filter(Einsatz=einsatz).filter(
-        pk__gt=lastID).order_by('Erstellt', 'pk'))
-    return JsonResponse(neueMeldungen, safe=False)
+def oel_einsatzstelle_notiz(request, einsatz_id, einsatzstelle_id):
+    if request.method != 'POST':
+        return HttpResponseRedirect(reverse('doku:oel', args=[einsatz_id]))
+    return _notiz_anlegen(request, einsatz_id, einsatzstelle_id)
 
 
 # ---------------------------------------------------------------------------
@@ -467,39 +569,43 @@ def _iso(zeitpunkt):
     return zeitpunkt.isoformat() if zeitpunkt else None
 
 
-def _wants_json(request):
-    """Erkennt Anfragen der Live-Oberflaeche (fetch) gegenueber Formular-Posts."""
-    if request.headers.get('X-Requested-With') in ('fetch', 'XMLHttpRequest'):
-        return True
-    return 'application/json' in request.headers.get('Accept', '')
+def berechne_summe_personal(einsatz_id, fahrzeuge=None, extra_zuege=None):
+    """Staerken je Zug (inkl. externer Zuege) und Gesamtsumme."""
+    if fahrzeuge is None:
+        fahrzeuge = _eingesetzte_fahrzeuge(einsatz_id)
+    if extra_zuege is None:
+        extra_zuege = ZugExtra.objects.filter(Einsatz=einsatz_id).order_by('Name')
+
+    def leer():
+        return {'zugfuehrer': 0, 'gruppenfuehrer': 0, 'mannschaft': 0, 'atemschutz': 0}
+
+    summe = {name: leer() for name in Zug.objects.order_by('pk').values_list('Name', flat=True)}
+    gesamt = leer()
+    eintraege = [(f.Name.Zug.Name, f) for f in fahrzeuge] + [(z.Name, z) for z in extra_zuege]
+    for name, eintrag in eintraege:
+        for ziel in (summe.setdefault(name, leer()), gesamt):
+            ziel['zugfuehrer'] += eintrag.Zugfuehrer
+            ziel['gruppenfuehrer'] += eintrag.Gruppenfuehrer
+            ziel['mannschaft'] += eintrag.Mannschaft
+            ziel['atemschutz'] += eintrag.Atemschutz
+    summe['Gesamt'] = gesamt
+    return summe
 
 
-def _state_antwort(request, einsatz_id, fehler=None, status=200):
-    """Antwort fuer Schreibzugriffe: JSON fuer fetch, sonst klassischer Redirect."""
-    if _wants_json(request):
-        daten = {
-            'ok': fehler is None,
-            'version': EinsatzRevision.get_version(einsatz_id),
-        }
-        if fehler:
-            daten['error'] = str(fehler)
-        return JsonResponse(daten, status=status if fehler else 200)
-    if fehler:
-        return HttpResponse("<h1>Fehler bei der Verarbeitung</h1><h2>" + escape(str(fehler)) + "</h2>")
-    return HttpResponseRedirect(reverse('doku:einsatz', args=[einsatz_id]))
-
-
-def build_einsatz_state(einsatz):
-    """Kompletter, fuer alle Clients identischer Zustand eines Einsatzes."""
-    meldungen = Meldung.objects.filter(Einsatz=einsatz).select_related('Autor', 'Zug').order_by('-Erstellt', '-pk')
-    fahrzeuge = Fahrzeug.objects.filter(Einsatz=einsatz).select_related('Name', 'Name__Zug', 'Name__Ort') \
-        .order_by('Name__Zug', 'Name__Ort__Langname', 'Name__Funkname')
-    zuege_extra = ZugExtra.objects.filter(Einsatz=einsatz).order_by('Name')
-    personen = Person.objects.filter(Einsatz=einsatz).order_by('Nachname', 'Vorname')
-    einsatzstellen = Einsatzstellen.objects.filter(Einsatz=einsatz).select_related('Ort', 'Einheit')
+def build_einsatz_state(einsatz_id, mit_personen):
+    """Kompletter, fuer alle angemeldeten Clients identischer Zustand eines Einsatzes."""
+    # Die Version muss zuerst gelesen werden: aendert sich danach noch etwas,
+    # ist der Stand hoechstens neuer als seine Nummer und wird erneut geholt.
+    version = EinsatzRevision.get_version(einsatz_id)
+    einsatz = _einsatz_lesen(einsatz_id)
+    fahrzeuge = list(_eingesetzte_fahrzeuge(einsatz_id))
+    zuege_extra = list(ZugExtra.objects.filter(Einsatz=einsatz_id).order_by('Name'))
+    personen = Person.objects.filter(Einsatz=einsatz_id).order_by('Nachname', 'Vorname', 'pk') if mit_personen else []
 
     return {
-        'version': EinsatzRevision.get_version(einsatz.pk),
+        'version': version,
+        # Laesst den Browser erkennen, dass die Sitzung abgelaufen ist
+        'angemeldet': mit_personen,
         'einsatz': {
             'Nummer': einsatz.Nummer,
             'extNummer': einsatz.extNummer,
@@ -517,10 +623,10 @@ def build_einsatz_state(einsatz):
             'Inhalt': m.Inhalt,
             'Wichtig': m.Wichtig,
             'Erstellt': _iso(m.Erstellt),
-            'Autor': (m.Autor.get_full_name() or m.Autor.get_username()) if m.Autor else "",
+            'Autor': m.Autor.get_full_name() or m.Autor.get_username(),
             'Zug': m.Zug.Name if m.Zug else None,
             'Farbe': m.Zug.Farbe if m.Zug else None,
-        } for m in meldungen],
+        } for m in _meldungen(einsatz_id)],
         'fahrzeuge': [{
             'pk': f.pk,
             'Funkname': f.Name.Funkname,
@@ -541,7 +647,7 @@ def build_einsatz_state(einsatz):
             'Mannschaft': z.Mannschaft,
             'Atemschutz': z.Atemschutz,
         } for z in zuege_extra],
-        'staerken': berechne_summe_personal(einsatz.pk),
+        'staerken': berechne_summe_personal(einsatz_id, fahrzeuge, zuege_extra),
         'personen': [{
             'pk': p.pk,
             'Nachname': p.Nachname,
@@ -549,17 +655,43 @@ def build_einsatz_state(einsatz):
             'Rolle': p.Rolle,
             'Notizen': p.Notizen,
         } for p in personen],
-        'einsatzstellen': {
-            'gesamt': einsatzstellen.count(),
-            'offen': einsatzstellen.filter(Abgeschlossen=None).count(),
-        },
+        'einsatzstellen': Einsatzstellen.objects.filter(Einsatz=einsatz_id).aggregate(
+            gesamt=Count('pk'), offen=Count('pk', filter=Q(Abgeschlossen=None))),
     }
 
 
+def _state_etag(request, einsatz_id):
+    version = EinsatzRevision.objects.filter(Einsatz_id=einsatz_id).values_list('Version', flat=True).first()
+    if version is None:
+        return None
+    return f'"{einsatz_id}-{version}-{int(request.user.is_authenticated)}"'
+
+
+@gzip_page
+@lesezugriff
+@condition(etag_func=_state_etag)
 def einsatz_state(request, einsatz_id):
     """Liefert den gesamten Einsatzzustand als JSON-Snapshot."""
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    return JsonResponse(build_einsatz_state(einsatz))
+    antwort = JsonResponse(build_einsatz_state(einsatz_id, mit_personen=request.user.is_authenticated))
+    antwort['Cache-Control'] = 'private, no-cache'
+    return antwort
+
+
+def _events_pruefen(request, einsatz_id):
+    """Zugriffs- und Existenzpruefung; gibt die Datenbankverbindung wieder frei.
+
+    Ohne das Schliessen wuerde jeder Stream seine Verbindung bis zum Ende
+    belegen und Postgres bei vielen offenen Browsern keine neuen mehr annehmen.
+    """
+    try:
+        if not darf_lesen(request):
+            return anmeldung_noetig(request)
+        if not Einsatz.objects.filter(pk=einsatz_id).exists():
+            raise Http404
+        return None
+    finally:
+        if not connection.in_atomic_block:
+            connection.close()
 
 
 async def einsatz_events(request, einsatz_id):
@@ -569,145 +701,95 @@ async def einsatz_events(request, einsatz_id):
     kompletten Snapshot. So bleiben alle geoeffneten Geraete auf demselben
     Stand, ohne dass zusaetzliche Infrastruktur (Redis o.ae.) noetig ist.
     """
+    if request.method != 'GET':
+        return HttpResponseNotAllowed(['GET'])
+    abgelehnt = await sync_to_async(_events_pruefen)(request, einsatz_id)
+    if abgelehnt is not None:
+        return abgelehnt
     try:
         client_version = int(request.GET.get('version', 0))
-    except (TypeError, ValueError):
+    except ValueError:
         client_version = 0
 
     async def event_stream():
-        letzte_version = client_version
-        letzter_ping = time.monotonic()
-        start = time.monotonic()
+        bekannt = client_version
+        ende = time.monotonic() + SSE_MAX_LIFETIME
         # Initialer Kommentar, damit der Browser die Verbindung als offen sieht
         yield ": verbunden\n\n"
-        try:
-            while time.monotonic() - start < SSE_MAX_LIFETIME:
-                aktuelle_version = await EinsatzRevision.objects.filter(Einsatz_id=einsatz_id) \
-                    .values_list('Version', flat=True).afirst()
-                aktuelle_version = aktuelle_version or 0
-                if aktuelle_version != letzte_version:
-                    letzte_version = aktuelle_version
-                    letzter_ping = time.monotonic()
-                    yield "event: change\ndata: " + json.dumps({'version': aktuelle_version}) + "\n\n"
-                elif time.monotonic() - letzter_ping > SSE_PING_INTERVAL:
-                    letzter_ping = time.monotonic()
+        with waechter().abonnieren(einsatz_id) as abo:
+            while time.monotonic() < ende:
+                try:
+                    bekannt = await asyncio.wait_for(abo.naechste(bekannt), timeout=SSE_PING_INTERVAL)
+                except TimeoutError:
                     yield ": ping\n\n"
-                await asyncio.sleep(SSE_POLL_INTERVAL)
-        except asyncio.CancelledError:
-            # Client hat die Verbindung geschlossen
-            raise
+                else:
+                    yield "event: change\ndata: " + json.dumps({'version': bekannt}) + "\n\n"
 
     antwort = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
     antwort['Cache-Control'] = 'no-cache, no-transform'
     antwort['X-Accel-Buffering'] = 'no'
-    antwort['Connection'] = 'keep-alive'
     return antwort
 
 
-def berechne_summe_personal(einsatz_id):
-    """Staerken je Zug (inkl. externer Zuege) und Gesamtsumme."""
-    zuege = Zug.objects.all()
-    extra_zuege = ZugExtra.objects.filter(Einsatz=einsatz_id)
-    summe = {}
-    zf = 0
-    gf = 0
-    ms = 0
-    agt = 0
-    for zug in zuege:
-        summe[zug.Name] = {
-            'zugfuehrer': 0,
-            'gruppenfuehrer': 0,
-            'mannschaft': 0,
-            'atemschutz': 0
-        }
-        try:
-            for fahrzeug in Fahrzeug.objects.filter(Einsatz=einsatz_id).filter(Name__Zug__Name__contains=zug.Name):
-                summe[zug.Name]['zugfuehrer'] += fahrzeug.Zugfuehrer
-                zf += fahrzeug.Zugfuehrer
-                summe[zug.Name]['gruppenfuehrer'] += fahrzeug.Gruppenfuehrer
-                gf += fahrzeug.Gruppenfuehrer
-                summe[zug.Name]['mannschaft'] += fahrzeug.Mannschaft
-                ms += fahrzeug.Mannschaft
-                summe[zug.Name]['atemschutz'] += fahrzeug.Atemschutz
-                agt += fahrzeug.Atemschutz
-        except FileExistsError:
-            summe.pop(zug.Name)
-    for zug in extra_zuege:
-        summe[zug.Name] = {
-            'zugfuehrer': zug.Zugfuehrer,
-            'gruppenfuehrer': zug.Gruppenfuehrer,
-            'mannschaft': zug.Mannschaft,
-            'atemschutz': zug.Atemschutz
-        }
-        zf += zug.Zugfuehrer
-        gf += zug.Gruppenfuehrer
-        ms += zug.Mannschaft
-        agt += zug.Atemschutz
-    summe['Gesamt'] = {
-        'zugfuehrer': zf,
-        'gruppenfuehrer': gf,
-        'mannschaft': ms,
-        'atemschutz': agt
-    }
-    return summe
+# ---------------------------------------------------------------------------
+# Einzelabfragen fuer externe Abnehmer
+# ---------------------------------------------------------------------------
+
+@lesezugriff
+def meldung(request, einsatz_id):
+    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
+    try:
+        last_id = int(request.GET.get('lastID', 0))
+    except ValueError:
+        return fehlerantwort(request, "lastID muss eine Zahl sein.")
+    meldungen = Meldung.objects.filter(Einsatz=einsatz, pk__gt=last_id).order_by('Erstellt', 'pk')
+    return JsonResponse(serializers.serialize("json", meldungen, fields=(
+        'Inhalt', 'Wichtig', 'Erstellt', 'Autor', 'Einsatz', 'Zug')), safe=False)
 
 
+@lesezugriff
 def summe_Personal(request, einsatz_id):
     return JsonResponse(json.dumps(berechne_summe_personal(einsatz_id)), safe=False)
 
 
-def add_extra_zug(request, einsatz_id):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
-    einsatz = get_object_or_404(Einsatz, pk=einsatz_id)
-    if einsatz.Ende:
-        raise PermissionDenied
-    try:
-        name = request.POST['Name']
-        besatzung = request.POST['Besatzung']
-        zugfuehrer = int(besatzung.split("/")[0])
-        gruppenfuehrer = int(besatzung.split("/")[1])
-        mannschaft = int(besatzung.split("/")[2])
-        atemschutz = request.POST.get('Atemschutz', 0)
-        if atemschutz == "":
-            atemschutz = 0
-    except Exception:
-        return _state_antwort(request, einsatz_id, fehler="Ungueltige Zug- oder Staerkeangabe.", status=400)
-    else:
-        try:
-            z = ZugExtra.objects.filter(Einsatz=einsatz).filter(Name=name)[0]
-            z.Zugfuehrer = zugfuehrer
-            z.Gruppenfuehrer = gruppenfuehrer
-            z.Mannschaft = mannschaft
-            z.Atemschutz = atemschutz
-        except:
-            z = ZugExtra(Name=name, Zugfuehrer=zugfuehrer, Gruppenfuehrer=gruppenfuehrer, Mannschaft=mannschaft,
-                         Atemschutz=atemschutz, Einsatz=einsatz)
-        z.save()
-        return _state_antwort(request, einsatz_id)
+def _einzelobjekt(modell, pk):
+    return JsonResponse(serializers.serialize('json', [get_object_or_404(modell, pk=pk)]), safe=False)
 
 
+@lesezugriff
 def get_ort(request, ort_id):
-    o = get_object_or_404(Ort, pk=ort_id)
-    o = serializers.serialize('json', [o])
-    return JsonResponse(o, safe=False)
+    return _einzelobjekt(Ort, ort_id)
 
 
+@lesezugriff
 def get_stichwort(request, stichwort_id):
-    o = get_object_or_404(Stichwort, pk=stichwort_id)
-    o = serializers.serialize('json', [o])
-    return JsonResponse(o, safe=False)
+    return _einzelobjekt(Stichwort, stichwort_id)
 
 
+@lesezugriff
 def get_zug(request, zug_id):
-    o = get_object_or_404(Zug, pk=zug_id)
-    o = serializers.serialize('json', [o])
-    return JsonResponse(o, safe=False)
+    return _einzelobjekt(Zug, zug_id)
 
 
+def get_icons():
+    icons = []
+    for icon in os.listdir(settings.BASE_DIR / 'doku/static/doku/icons'):
+        name = icon.split(".")[0]
+        nummer, _, rest = name.partition("_")
+        if nummer.isdecimal() and rest:
+            icons.append({'path': icon, 'name': rest, 'order': int(nummer)})
+        else:
+            icons.append({'path': icon, 'name': name, 'order': 999})
+    icons.sort(key=lambda i: (i['order'], i['name']))
+    return icons
+
+
+# ---------------------------------------------------------------------------
+# Benutzer und Betrieb
+# ---------------------------------------------------------------------------
+
+@schreibzugriff
 def toggleNightmode(request):
-    if not request.user.is_authenticated:
-        raise PermissionDenied
     profil = Profile.objects.get_or_create(user=request.user)[0]
     profil.nightmode = not profil.nightmode
     profil.save()
@@ -720,83 +802,70 @@ def toggleNightmode(request):
 
 
 def neuer_benutzer(request):
-    if request.method == 'POST':
-        if len(User.objects.all()) == 0:
-            username = request.POST["username"]
-            password = request.POST["password"]
-            user = User.objects.create_user(username=username.lower(), password=password, email="")
-            user.is_staff = True
-            user.is_superuser = True
-            user.save()
-            return redirect('doku:index')
-    raise PermissionDenied
+    """Ersteinrichtung: legt den ersten Administrator an, danach gesperrt."""
+    if request.method != 'POST' or User.objects.exists():
+        raise PermissionDenied
+    username = request.POST.get('username', "").strip().lower()
+    password = request.POST.get('password', "")
+    try:
+        user = User(username=username, is_staff=True, is_superuser=True)
+        user.clean_fields(exclude=['password'])
+        password_validation.validate_password(password, user)
+    except ValidationError as fehler:
+        return fehlerantwort(request, " ".join(fehler.messages))
+    user.set_password(password)
+    user.save()
+    login(request, user, backend='django.contrib.auth.backends.ModelBackend')
+    return redirect('doku:index')
 
 
-def _build_einsatz_pdf_response(request, einsatz):
-    einstellungen = Einstellungen.objects.get_or_create(pk=1)[0]
-    alle_Meldungen = Meldung.objects.order_by('-Erstellt', '-pk').filter(Einsatz=einsatz.Nummer)
-    eingesetzte_Fahrzeuge = Fahrzeug.objects.filter(Einsatz=einsatz.Nummer).order_by('Name__Zug', 'Name__Ort__Langname',
-                                                                                       'Name__Funkname')
-    externe_zuege = ZugExtra.objects.filter(Einsatz=einsatz.Nummer).order_by('Name')
-    alle_Personen = Person.objects.filter(Einsatz=einsatz.Nummer)
-    fahrzeug_gesamt_zugfuehrer = 0
-    fahrzeug_gesamt_gruppenfuehrer = 0
-    fahrzeug_gesamt_mannschaft = 0
-    fahrzeug_gesamt_agt = 0
-    for fahrzeug in eingesetzte_Fahrzeuge:
-        fahrzeug_gesamt_zugfuehrer += fahrzeug.Zugfuehrer
-        fahrzeug_gesamt_gruppenfuehrer += fahrzeug.Gruppenfuehrer
-        fahrzeug_gesamt_mannschaft += fahrzeug.Mannschaft
-        fahrzeug_gesamt_agt += fahrzeug.Atemschutz
-    for zug in externe_zuege:
-        fahrzeug_gesamt_zugfuehrer += zug.Zugfuehrer
-        fahrzeug_gesamt_gruppenfuehrer += zug.Gruppenfuehrer
-        fahrzeug_gesamt_mannschaft += zug.Mannschaft
-        fahrzeug_gesamt_agt += zug.Atemschutz
-
-    fahrzeug_gesamt_personal = fahrzeug_gesamt_zugfuehrer + fahrzeug_gesamt_gruppenfuehrer + fahrzeug_gesamt_mannschaft
-    dauer = einsatz.getDuration()
-    dauer_gesamtsekunden = max(int(dauer.total_seconds()), 0)
-    dauer_tage = dauer_gesamtsekunden // 86400
-    dauer_stunden = (dauer_gesamtsekunden % 86400) // 3600
-    dauer_minuten = (dauer_gesamtsekunden % 3600) // 60
-
-    context = {
-        'einsatz': einsatz,
-        'einstellungen': einstellungen,
-        'alle_Meldungen': alle_Meldungen,
-        'eingesetzte_Fahrzeuge': eingesetzte_Fahrzeuge,
-        'externe_zuege': externe_zuege,
-        'fahrzeug_gesamt_zugfuehrer': fahrzeug_gesamt_zugfuehrer,
-        'fahrzeug_gesamt_gruppenfuehrer': fahrzeug_gesamt_gruppenfuehrer,
-        'fahrzeug_gesamt_mannschaft': fahrzeug_gesamt_mannschaft,
-        'fahrzeug_gesamt_agt': fahrzeug_gesamt_agt,
-        'fahrzeug_gesamt_personal': fahrzeug_gesamt_personal,
-        'alle_Personen': alle_Personen,
-        'dauer_tage': dauer_tage,
-        'dauer_stunden': dauer_stunden,
-        'dauer_minuten': dauer_minuten,
-        'today': timezone.now(),
-    }
-
-    pdf = build_einsatz_pdf(context)
-
-    response = HttpResponse(pdf, content_type='application/pdf')
-    ext_nummer = einsatz.extNummer if einsatz.extNummer else einsatz.Nummer
-    filename = f'Einsatzdoku_{ext_nummer}_{einsatz.Stichwort.Kurzname}_{einsatz.Ort.Kurzname}.pdf'
-    response['Content-Disposition'] = f'attachment; filename="{filename}"'
-    return response
+def csrf_fehler(request, reason=""):
+    """Tritt z.B. auf, wenn sich jemand in einem anderen Tab neu angemeldet hat."""
+    if wants_json(request):
+        return json_fehler("Die Sitzung hat sich geändert. Bitte die Seite neu laden.", 403)
+    return csrf_failure(request, reason=reason)
 
 
+def healthz(request):
+    """Fuer den Container-Healthcheck: Anwendung und Datenbank erreichbar."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT 1")
+    return HttpResponse("ok", content_type='text/plain')
+
+
+# ---------------------------------------------------------------------------
+# PDF-Export
+# ---------------------------------------------------------------------------
+
+@nur_angemeldet
 def einsatz_pdf_export(request, einsatz_id):
     """Generiert ein PDF-Export einer Einsatzdokumentation"""
-    try:
-        einsatz = Einsatz.objects.filter(Nummer=einsatz_id)[0]
-    except:
-        return HttpResponseServerError("Einsatz nicht gefunden")
+    einsatz = _einsatz_lesen(einsatz_id)
+    fahrzeuge = list(_eingesetzte_fahrzeuge(einsatz_id))
+    externe_zuege = list(ZugExtra.objects.filter(Einsatz=einsatz_id).order_by('Name'))
+    gesamt = berechne_summe_personal(einsatz_id, fahrzeuge, externe_zuege)['Gesamt']
+    sekunden = max(int(einsatz.getDuration().total_seconds()), 0)
 
-    try:
-        return _build_einsatz_pdf_response(request, einsatz)
-    except Exception as e:
-        return HttpResponseServerError(f"Fehler beim Generieren des PDF: {str(e)}")
+    pdf = build_einsatz_pdf({
+        'einsatz': einsatz,
+        'einstellungen': einstellungen_fuer(request),
+        'alle_Meldungen': _meldungen(einsatz_id),
+        'eingesetzte_Fahrzeuge': fahrzeuge,
+        'externe_zuege': externe_zuege,
+        'fahrzeug_gesamt_zugfuehrer': gesamt['zugfuehrer'],
+        'fahrzeug_gesamt_gruppenfuehrer': gesamt['gruppenfuehrer'],
+        'fahrzeug_gesamt_mannschaft': gesamt['mannschaft'],
+        'fahrzeug_gesamt_agt': gesamt['atemschutz'],
+        'fahrzeug_gesamt_personal': gesamt['zugfuehrer'] + gesamt['gruppenfuehrer'] + gesamt['mannschaft'],
+        'alle_Personen': _personen(request, einsatz_id),
+        'dauer_tage': sekunden // 86400,
+        'dauer_stunden': (sekunden % 86400) // 3600,
+        'dauer_minuten': (sekunden % 3600) // 60,
+        'today': timezone.now(),
+    })
 
+    antwort = HttpResponse(pdf, content_type='application/pdf')
+    dateiname = f'Einsatzdoku_{einsatz.extNummer or einsatz.Nummer}_{einsatz.Stichwort.Kurzname}_{einsatz.Ort.Kurzname}.pdf'
+    antwort['Content-Disposition'] = content_disposition_header(True, dateiname.replace('/', '-'))
+    antwort['Cache-Control'] = 'private, no-store'
+    return antwort

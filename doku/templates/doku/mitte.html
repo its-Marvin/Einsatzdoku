@@ -1,49 +1,43 @@
 <!-- Abschnitt Meldungen -->
 <div class="Modul mittleresModul">
-	<center><h4>{% if einsatz.Training %}Trainings-{% endif %}Meldungen / Einsatzverlauf</h4></center>
-	<div style="display:block;">
-		<div class="spacer"></div>
-		{% if autor and not einsatz.Ende %}
-			<div class="Formular">
-				<form name="neue_Meldung" class="js-live-form" action="{% url 'doku:neueMeldung' einsatz.Nummer %}" method="post" autocomplete="off">
-					{% csrf_token %}
-					<input hidden class="do-not-show" autocomplete="false">
-					<select id="MeldungZug" name="Zug" onchange="rememberZug(this)">
-						<option value="" disabled {% if not vorgabe_zug %}selected{% endif %}>Zugauswahl</option>
-						<option value="">Kein Zug</option>
-						{% for Zug in alle_Zuege %}
-							<option value="{{ Zug.Name }}: " {% if vorgabe_zug and Zug.pk == vorgabe_zug.pk %}selected{% endif %}>{{ Zug.Name }}</option>
-						{% endfor %}
-					</select>
-					<input id="MeldungInhalt" name="Inhalt" placeholder="Neue Meldung" autofocus required/>
-					<div class="spacer"></div>
-					<div class="checkboxdiv"><label class="container">
-						<input name="Wichtig" type="checkbox">
-						<span class="checkmark">X</span>
-					</label></div>
-					<input type="submit" class="check" value="Neue Meldung hinzufügen">
-				</form>
+	<h2 class="Mitteltitel">{% if einsatz.Training %}Trainings-{% endif %}Meldungen / Einsatzverlauf</h2>
+	{% if bearbeitbar %}
+	<div class="Formular">
+		<form name="neue_Meldung" class="js-live-form" action="{% url 'doku:neueMeldung' einsatz.Nummer %}" method="post" autocomplete="off"
+			  data-unklar="Es ist unklar, ob die Meldung gespeichert wurde. Bitte erneut absenden, sie wird dadurch nicht doppelt eingetragen.">
+			{% csrf_token %}
+			<!-- Eindeutiger Schlüssel je Eintrag, wird von formulare.js gesetzt -->
+			<input type="hidden" name="Schluessel" value="">
+			<div class="Meldungszeile">
+				<select id="MeldungZug" name="Zug" aria-label="Zug">
+					<option value="" disabled {% if not vorgabe_zug %}selected{% endif %}>Zugauswahl</option>
+					<option value="">Kein Zug</option>
+					{% for Zug in alle_Zuege %}
+						<option value="{{ Zug.Name }}: "{% if vorgabe_zug and Zug.pk == vorgabe_zug.pk %} selected{% endif %}>{{ Zug.Name }}</option>
+					{% endfor %}
+				</select>
+				<input id="MeldungInhalt" name="Inhalt" aria-label="Neue Meldung" placeholder="Neue Meldung" data-erstes-feld required>
 			</div>
-		{% endif %}
-		<!-- Wird live aus dem Einsatzzustand gerendert (component-meldung.js) -->
-		<div class="Meldungsliste do-not-print"></div>
-		{% if alle_Meldungen %}
-			<table class="do-not-show">
-				<tr>
-					<th class="spalte1">Meldungstext</th>
-					<th class="spalte2">Autor</th>
-					<th class="spalte3h">Zeitpunkt</th>
-					<th class="spalte4">FEL</th>
-				</tr>
-				{% for Meldung in alle_Meldungen %}
-					<tr>
-						<td class="spalte1">{{ Meldung.Inhalt }}{% if Meldung.Wichtig %}{% endif %}</td>
-						<td class="spalte2">{{ Meldung.Autor.first_name }} {{ Meldung.Autor.last_name }}</td>
-						<td class="spalte3">{{ Meldung.Erstellt }}</td>
-						<td class="spalte4">{% if Meldung.Wichtig %}&#10004;{% else %}X{% endif %}</td>
-					</tr>
-				{% endfor %}
-			</table>
-		{% endif %}
-    </div>
+			<div class="Bestaetigung">
+				<label class="Haken"><input name="Wichtig" type="checkbox"><span>Wichtig</span></label>
+				<input type="submit" value="Neue Meldung hinzufügen">
+			</div>
+		</form>
+	</div>
+	{% elif einsatz.Ende %}
+	<p class="Hinweis do-not-print">Der Einsatz ist beendet. Meldungen können nicht mehr ergänzt werden.</p>
+	{% endif %}
+	<!-- Startzustand vom Server, danach live ergänzt (einsatz-live.js); dient auch als Druckansicht -->
+	{% now "Y-m-d" as heute %}
+	<ol id="Meldungsliste" aria-live="polite" aria-relevant="additions">
+		{% for m in alle_Meldungen %}
+		<li class="Meldung{% if m.Wichtig %} Wichtig{% endif %}" data-pk="{{ m.pk }}"{% if m.Zug and not m.Wichtig %} style="background-color: {{ m.Zug.Farbe }}"{% endif %}>
+			<time class="Meldung-zeit" datetime="{{ m.Erstellt|date:"c" }}">{% if m.Erstellt|date:"Y-m-d" == heute %}{{ m.Erstellt|date:"H:i" }}{% else %}{{ m.Erstellt|date:"d.m.Y H:i" }}{% endif %}</time>
+			<span class="Meldung-text">{{ m.Inhalt }}</span>
+			<strong class="Meldung-marke">{% if m.Wichtig %}Wichtig{% endif %}</strong>
+			<span class="Meldung-autor">{% firstof m.Autor.get_full_name m.Autor.get_username %}</span>
+		</li>
+		{% endfor %}
+	</ol>
+	<p id="Meldungen-leer" class="Hinweis"{% if alle_Meldungen %} hidden{% endif %}>Noch keine Meldungen.</p>
 </div>
