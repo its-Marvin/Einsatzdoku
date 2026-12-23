@@ -11,6 +11,35 @@
 		</div>
 	</details>
 
+	<!-- Startzustand vom Server, danach live aktualisiert (aufgaben.js) -->
+	<details class="Abschnitt nur-mit-liste" open>
+		<summary><h2>Notizen und Aufgaben</h2></summary>
+		{% if bearbeitbar %}
+		<form name="neue_Aufgabe" class="js-live-form" action="{% url 'doku:neueAufgabe' einsatz.Nummer %}" method="post" autocomplete="off"
+			  data-unklar="Es ist unklar, ob die Notiz gespeichert wurde. Bitte erneut absenden, sie wird dadurch nicht doppelt eingetragen.">
+			{% csrf_token %}
+			<input type="hidden" name="Schluessel" value="">
+			<textarea name="Text" rows="1" data-erstes-feld data-enter-sendet aria-label="Neue Notiz oder Aufgabe" placeholder="Neue Notiz / Aufgabe"
+					  maxlength="{{ max_aufgabe }}" required></textarea>
+			<input type="submit" value="Hinzufügen">
+		</form>
+		{% endif %}
+		{% if autor %}
+		<ul id="Aufgabenliste" data-url="{% url 'doku:aufgabe' einsatz.Nummer 0 %}" data-maxlaenge="{{ max_aufgabe }}"{% if bearbeitbar %} data-bearbeitbar{% endif %}>
+			{% for a in alle_Aufgaben %}
+			<li class="Aufgabe{% if a.Erledigt %} erledigt{% endif %}">
+				<input type="checkbox" aria-label="Erledigt: {{ a.Text }}" disabled{% if a.Erledigt %} checked{% endif %}>
+				<span class="Aufgabe-text">{{ a.Text }}</span>
+				<small class="Aufgabe-info">{% firstof a.Autor.get_full_name a.Autor.get_username %}</small>
+			</li>
+			{% endfor %}
+		</ul>
+		<p id="Aufgaben-leer" class="Hinweis do-not-print"{% if alle_Aufgaben %} hidden{% endif %}>Noch keine Notizen.</p>
+		{% else %}
+		<p class="Hinweis do-not-print">Notizen sind nur nach Anmeldung sichtbar.</p>
+		{% endif %}
+	</details>
+
 	<!-- Stärkemeldungen -->
 	{% if einstellungen.Fahrzeuge %}
 	<details class="Abschnitt nur-mit-liste" open>
@@ -19,14 +48,15 @@
 		<form name="neues_Fahrzeug" class="js-live-form" action="{% url 'doku:neuesFahrzeug' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob das Fahrzeug gespeichert wurde. Erneutes Absenden ist unschädlich, es wird nicht doppelt gezählt.">
 			{% csrf_token %}
-			<select name="Name" aria-label="Fahrzeug">
+			<select name="Name" aria-label="Fahrzeug" required>
+				<option value="" disabled selected>Fahrzeug</option>
 				{% for Fahrzeug in alle_Fahrzeuge %}
 					<option value="{{ Fahrzeug.Funkname }}">{{ Fahrzeug }}</option>
 				{% endfor %}
 			</select>
 			<input name="Besatzung" data-besatzung aria-label="Stärke: Zugführer, Gruppenführer, Mannschaft" placeholder="0/0/0"
-				   inputmode="numeric" pattern="[0-9]/[0-9]/[0-9]" maxlength="5" title="Drei Ziffern: Zugführer/Gruppenführer/Mannschaft" required>
-			<input name="Atemschutz" aria-label="Atemschutzgeräteträger" placeholder="AGT" type="number" min="0" max="9">
+				   inputmode="numeric" pattern="[0-9]/[0-9]/[0-9]" maxlength="11" title="Drei Ziffern von 0 bis 9: Zugführer/Gruppenführer/Mannschaft, z.B. 0/1/8" required>
+			<input name="Atemschutz" aria-label="Atemschutzgeräteträger" placeholder="AGT" type="number" min="0" max="9" required>
 			<input type="submit" value="Hinzufügen / Ändern">
 		</form>
 		{% endif %}
@@ -47,7 +77,7 @@
 			<input name="Name" aria-label="Zug oder externes Fahrzeug" placeholder="Zug / externes Fahrzeug" maxlength="50" required>
 			<input name="Besatzung" aria-label="Stärke: Zugführer, Gruppenführer, Mannschaft" placeholder="0/0/0"
 				   pattern="[0-9]{1,3}/[0-9]{1,3}/[0-9]{1,3}" maxlength="11" title="Zugführer/Gruppenführer/Mannschaft, z.B. 1/3/18" required>
-			<input name="Atemschutz" aria-label="Atemschutzgeräteträger" placeholder="AGT" type="number" min="0" max="999">
+			<input name="Atemschutz" aria-label="Atemschutzgeräteträger" placeholder="AGT" type="number" min="0" max="999" required>
 			<input type="submit" value="Hinzufügen / Ändern">
 		</form>
 		{% endif %}

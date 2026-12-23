@@ -1,10 +1,11 @@
 # Geheimnisse und Einstellungen stehen in der Datei .env (Vorlage: .env.example)
 services:
   reverse-proxy:
+    # Die einzige Route steht unten bei "configs". Traefik braucht dadurch
+    # keinen Zugriff auf Docker und damit auch nicht auf den Server.
     image: traefik:v3
     command:
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
+      - --providers.file.filename=/etc/traefik/routen.yml
       - --entrypoints.web.address=:80
       # HTTPS mit Let's Encrypt: Zeilen einkommentieren, siehe README
       #- --entrypoints.web.http.redirections.entrypoint.to=websecure
@@ -15,21 +16,16 @@ services:
     ports:
       - "80:80"
       #- "443:443"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+    configs:
+      - source: routen
+        target: /etc/traefik/routen.yml
+    #volumes:
       #- letsencrypt:/letsencrypt
     restart: unless-stopped
 
   doku:
     image: ghcr.io/its-marvin/einsatzdoku:${EINSATZDOKU_VERSION:-1.2.0}
     build: .
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.einsatzdoku.rule=PathPrefix(`/`)"
-      - "traefik.http.services.einsatzdoku.loadbalancer.server.port=8000"
-      # HTTPS: obige rule-Zeile durch Host(`elw.example.de`) ersetzen und
-      #- "traefik.http.routers.einsatzdoku.entrypoints=websecure"
-      #- "traefik.http.routers.einsatzdoku.tls.certresolver=le"
     environment:
       TZ: Europe/Berlin
       DB_TYPE: POSTGRES
@@ -42,6 +38,7 @@ services:
       DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-*}
       DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-}
       DJANGO_BEHIND_TLS_PROXY: ${DJANGO_BEHIND_TLS_PROXY:-False}
+      DJANGO_BEHIND_PROXY: 'True'
     restart: unless-stopped
     depends_on:
       db:
@@ -49,8 +46,9 @@ services:
 
   db:
     # Feste Hauptversion: PostgreSQL startet nicht mit Daten einer anderen
-    # Hauptversion. Vor einem Wechsel immer ein Backup erstellen (siehe README).
-    image: postgres:${POSTGRES_VERSION:-18}
+    # Hauptversion, und Images vor 18 legen ihre Daten nicht im Volume elwdb ab.
+    # Umstieg nur mit Backup und Wiederherstellung (siehe README).
+    image: postgres:18
     restart: unless-stopped
     environment:
       POSTGRES_USER: doku
@@ -68,3 +66,22 @@ services:
 volumes:
   elwdb:
   #letsencrypt:
+
+configs:
+  routen:
+    content: |
+      http:
+        routers:
+          einsatzdoku:
+            rule: PathPrefix(`/`)
+            entryPoints: [web]
+            service: einsatzdoku
+            # HTTPS: die Zeilen rule und entryPoints oben ersetzen durch
+            #rule: Host(`elw.example.de`)
+            #entryPoints: [websecure]
+            #tls: {certResolver: le}
+        services:
+          einsatzdoku:
+            loadBalancer:
+              servers:
+                - url: http://doku:8000

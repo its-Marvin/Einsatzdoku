@@ -23,13 +23,21 @@ def _ist_heute(zeitpunkt):
     return timezone.localtime(zeitpunkt).date() == timezone.localdate()
 
 
+def zeitzusatz(zeitpunkt):
+    """" MESZ"/" MEZ" in der doppelten Stunde bei der Umstellung auf Winterzeit, sonst leer."""
+    lokal = timezone.localtime(zeitpunkt)
+    if lokal.replace(fold=0).utcoffset() == lokal.replace(fold=1).utcoffset():
+        return ""
+    return " MESZ" if lokal.dst() else " MEZ"
+
+
 class Meldung(models.Model):
     Inhalt = models.TextField(blank=False)
     Wichtig = models.BooleanField(default=False)
     Erstellt = models.DateTimeField(auto_now_add=True, editable=False)
     Autor = models.ForeignKey(get_user_model(), on_delete=models.PROTECT, editable=False)
     Einsatz = models.ForeignKey('Einsatz', on_delete=models.PROTECT, editable=False)
-    Zug = models.ForeignKey('Zug', on_delete=models.SET_NULL, null=True, default=None, blank=True)
+    Zug = models.ForeignKey('Zug', on_delete=models.PROTECT, null=True, default=None, blank=True)
     # Vom Browser vergebener Schluessel: wird dieselbe Eingabe nach einem
     # Verbindungsabbruch erneut gesendet, entsteht keine zweite Meldung.
     Schluessel = models.UUIDField(null=True, blank=True, unique=True, editable=False, default=None)
@@ -45,6 +53,9 @@ class Meldung(models.Model):
 
     def getTimeCreated(self):
         return _uhrzeit(self.Erstellt)
+
+    def getZeitzusatz(self):
+        return zeitzusatz(self.Erstellt)
 
     def getDateCreated(self):
         return date_format(timezone.localtime(self.Erstellt), 'd. F Y')
@@ -161,6 +172,27 @@ class Person(models.Model):
         return self.Nachname + ", " + self.Vorname + " (" + self.Rolle + ")"
 
 
+class Aufgabe(models.Model):
+    """Notiz oder Aufgabe zu einem Einsatz.
+
+    Arbeitshilfe, kein Teil des Einsatzprotokolls: im Gegensatz zu Meldungen
+    aenderbar und nicht im PDF enthalten.
+    """
+    Einsatz = models.ForeignKey('Einsatz', on_delete=models.PROTECT, editable=False)
+    Text = models.CharField(max_length=500)
+    Autor = models.ForeignKey(get_user_model(), on_delete=models.PROTECT, editable=False)
+    Erstellt = models.DateTimeField(auto_now_add=True, editable=False)
+    Erledigt = models.DateTimeField(null=True, blank=True, default=None)
+    # Wie bei Meldung: verhindert Dubletten bei erneutem Absenden
+    Schluessel = models.UUIDField(null=True, blank=True, unique=True, editable=False, default=None)
+
+    class Meta:
+        ordering = ('pk',)
+
+    def __str__(self):
+        return self.Text
+
+
 class Einheiten(models.Model):
     Einsatz = models.ForeignKey('Einsatz', on_delete=models.PROTECT)
     Name = models.CharField(max_length=50, null=False, blank=False)
@@ -254,7 +286,7 @@ class Einstellungen(SingletonModel):
     LesenOhneAnmeldung = models.BooleanField(
         "Lesen ohne Anmeldung", default=True,
         help_text="Einsätze und Meldungen sind auch ohne Anmeldung lesbar. "
-                  "Beteiligte Personen und der PDF-Export erfordern immer eine Anmeldung.")
+                  "Beteiligte Personen, Notizen und der PDF-Export erfordern immer eine Anmeldung.")
 
     class Meta:
         verbose_name = "Einstellungen"
@@ -318,6 +350,7 @@ VERSIONIERTE_MODELLE = (
     Fahrzeug,
     ZugExtra,
     Person,
+    Aufgabe,
     Einheiten,
     Einsatzstellen,
     Einsatzstellen_Notizen,
@@ -333,6 +366,21 @@ for _modell in VERSIONIERTE_MODELLE:
                       dispatch_uid='revision_save_' + _modell.__name__)
     post_delete.connect(_bump_revision, sender=_modell,
                         dispatch_uid='revision_delete_' + _modell.__name__)
+
+
+# Stammdaten, die in der Ansicht jedes Einsatzes vorkommen koennen
+STAMMDATEN_MODELLE = (Zug, Ort, Stichwort, Fahrzeuge)
+
+
+def _bump_laufende(sender, **kwargs):
+    # Feste Reihenfolge, damit sich zwei Aenderungen nicht gegenseitig sperren
+    for einsatz_id in Einsatz.objects.filter(Ende=None).order_by('pk').values_list('pk', flat=True):
+        EinsatzRevision.bump(einsatz_id)
+
+
+for _modell in STAMMDATEN_MODELLE:
+    post_save.connect(_bump_laufende, sender=_modell, dispatch_uid='stammdaten_save_' + _modell.__name__)
+    post_delete.connect(_bump_laufende, sender=_modell, dispatch_uid='stammdaten_delete_' + _modell.__name__)
 
 
 @receiver(post_save, sender=User)

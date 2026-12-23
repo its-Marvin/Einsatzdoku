@@ -1,29 +1,44 @@
 from django.contrib import admin
-from .forms import ZugForm, OrtForm
 
-# Register your models here.
-from .models import Fahrzeuge, Ort, Stichwort, Einstellungen, Zug
+from .anmeldung import AdminAnmeldeForm
+from .forms import OrtForm, ZugForm
+from .models import Einstellungen, Fahrzeuge, Ort, Stichwort, Zug
+
+# Gleiche Begrenzung der Fehlversuche wie bei der normalen Anmeldung
+admin.site.login_form = AdminAnmeldeForm
 
 
-class FahrzeugeAdmin(admin.ModelAdmin):
+class StammdatenAdmin(admin.ModelAdmin):
+    """Der Schluessel (z.B. die PLZ) ist nach dem Anlegen nicht mehr aenderbar.
+
+    Django wuerde sonst einen vorhandenen Datensatz mit dem neuen Schluessel
+    ueberschreiben und damit auch abgeschlossene Einsaetze veraendern.
+    """
+
+    def get_readonly_fields(self, request, obj=None):
+        felder = super().get_readonly_fields(request, obj)
+        return felder if obj is None else (*felder, self.opts.pk.name)
+
+
+@admin.register(Fahrzeuge)
+class FahrzeugeAdmin(StammdatenAdmin):
     list_display = ('Funkname', 'Typ', 'Ort')
 
 
-class StichwortAdmin(admin.ModelAdmin):
+@admin.register(Stichwort)
+class StichwortAdmin(StammdatenAdmin):
     list_display = ('Kurzname', 'Langname')
 
 
-class ZugAdmin(admin.ModelAdmin):
-    form = ZugForm
-
-
-class OrtAdmin(admin.ModelAdmin):
+@admin.register(Ort)
+class OrtAdmin(StammdatenAdmin):
     list_display = ('PLZ', 'Kurzname', 'Langname')
     form = OrtForm
 
 
-admin.site.register(Fahrzeuge, FahrzeugeAdmin)
-admin.site.register(Ort, OrtAdmin)
-admin.site.register(Stichwort, StichwortAdmin)
+@admin.register(Zug)
+class ZugAdmin(admin.ModelAdmin):
+    form = ZugForm
+
+
 admin.site.register(Einstellungen)
-admin.site.register(Zug, ZugAdmin)

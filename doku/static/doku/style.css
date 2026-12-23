@@ -150,6 +150,27 @@ li small { display: block; }
 .Person { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; align-items: start; }
 .Person small { grid-column: 1 / -1; }
 
+/* Haftnotiz-Gelb; der gelbe Fokusrahmen wäre darauf nicht zu sehen */
+.Aufgabe {
+	--fokus-color: #0050b0;
+	display: grid;
+	grid-template-columns: auto 1fr auto;
+	gap: 0 8px;
+	align-items: start;
+	background-color: #fff27a;
+}
+.Aufgabe > input { width: 20px; height: 20px; min-height: 0; margin: 0; accent-color: var(--highlight-color); cursor: pointer; }
+.Aufgabe > input:disabled { cursor: default; }
+.Aufgabe-text { white-space: pre-wrap; }
+.Aufgabe-info { grid-column: 2 / -1; }
+.Aufgabe.erledigt { opacity: .65; }
+.Aufgabe.erledigt .Aufgabe-text { text-decoration: line-through; }
+.Aufgabe.bearbeitet { opacity: 1; }
+.Aufgabe.bearbeitet > :not(form) { display: none; }
+.Aufgabenform { grid-column: 1 / -1; margin: 0; color: var(--text-color); }
+.Aufgabenknoepfe { display: flex; gap: 6px; }
+.Aufgabenknoepfe > * { flex: 1; min-height: 32px; margin: 0; padding: 5px; }
+
 .Meldung {
 	display: grid;
 	grid-template-columns: auto 1fr auto;
@@ -230,7 +251,9 @@ li small { display: block; }
 .Verbindung[data-zustand="live"] .Verbindung-symbol { color: #5fe05f; }
 [data-modus="tag"] .Verbindung[data-zustand="live"] .Verbindung-symbol { color: #007a00; }
 .Training .Verbindung .Verbindung-symbol { color: inherit !important; }
-.Verbindung[data-zustand="unterbrochen"], .Verbindung[data-zustand="abgemeldet"] {
+input[readonly] { opacity: .7; }
+form > .Knopf { width: 100%; padding: 5px; }
+.Verbindung[data-zustand="veraltet"], .Verbindung[data-zustand="unterbrochen"], .Verbindung[data-zustand="abgemeldet"] {
 	padding: 3px;
 	background-color: #ffcc00;
 	color: #000;
@@ -344,13 +367,32 @@ input[type=submit]:disabled { opacity: .5; cursor: progress; }
 	font-size: 85%;
 }
 
+/* Sichtbar, wenn kein Skript innerhalb von zehn Sekunden "live-bereit" setzt */
+.Startwarnung {
+	position: fixed;
+	inset: 0 0 auto 0;
+	z-index: 40;
+	margin: 0;
+	padding: 12px;
+	background-color: #ffcc00;
+	color: #000;
+	font-weight: bold;
+	text-align: center;
+	visibility: hidden;
+	animation: startwarnung 0s 10s forwards;
+}
+.Startwarnung a { color: inherit !important; }
+.live-bereit .Startwarnung { display: none; }
+@keyframes startwarnung { to { visibility: visible; } }
+
 /* ###################### Einblendungen ######################### */
 #toasts {
+	/* Mitte statt rechts: dort liegen Eingabefelder und Knöpfe */
 	position: fixed;
-	right: 14px;
-	bottom: 14px;
+	inset: auto 14px 14px;
 	z-index: 50;
 	display: grid;
+	margin: 0 auto;
 	gap: 8px;
 	width: min(440px, calc(100vw - 28px));
 }

@@ -19,7 +19,14 @@ from .models import Einstellungen
 
 
 class Eingabefehler(Exception):
-    """Ungueltige Eingabe; der Text wird dem Benutzer angezeigt."""
+    """Ungueltige Eingabe; der Text wird dem Benutzer angezeigt.
+
+    Weitere Angaben landen in der JSON-Antwort, z.B. ``aktuell`` bei einem Konflikt.
+    """
+
+    def __init__(self, text, **weitere):
+        super().__init__(text)
+        self.weitere = weitere
 
 
 class EinsatzBeendet(PermissionDenied):
@@ -55,9 +62,9 @@ def anmeldung_noetig(request):
     return redirect_to_login(request.get_full_path())
 
 
-def fehlerantwort(request, text, status=400):
+def fehlerantwort(request, text, status=400, **weitere):
     if wants_json(request):
-        return json_fehler(text, status)
+        return json_fehler(text, status, **weitere)
     return HttpResponse(
         "<!DOCTYPE html><html lang=\"de\"><meta charset=\"utf-8\"><title>Fehler</title>"
         "<h1>Fehler bei der Verarbeitung</h1><p>" + escape(str(text)) + "</p>", status=status)
@@ -68,6 +75,23 @@ def validierungstext(fehler):
     if hasattr(fehler, 'message_dict'):
         return " ".join(f"{feld}: {' '.join(texte)}" for feld, texte in fehler.message_dict.items())
     return " ".join(fehler.messages)
+
+
+def benutzer_kurz(user):
+    """Kennung und Anzeigename, None ohne Anmeldung."""
+    if not user.is_authenticated:
+        return None
+    return {'pk': user.pk, 'name': user.get_full_name() or user.get_username()}
+
+
+def _benutzer_gewechselt(request):
+    """Die Seite wurde fuer jemand anderen geladen, als jetzt angemeldet ist.
+
+    Passiert, wenn sich im selben Browser in einem zweiten Tab eine andere
+    Person anmeldet. Ihr darf kein fremder Text zugeschrieben werden.
+    """
+    erwartet = request.headers.get('X-Benutzer')
+    return bool(erwartet) and erwartet != str(request.user.pk)
 
 
 def lesezugriff(view):
@@ -99,6 +123,12 @@ def schreibzugriff(view):
             if wants_json(request):
                 return anmeldung_noetig(request)
             raise PermissionDenied
+        if _benutzer_gewechselt(request):
+            benutzer = benutzer_kurz(request.user)
+            return json_fehler(f"In diesem Browser ist jetzt {benutzer['name']} angemeldet.", 409, benutzer=benutzer)
+        # PostgreSQL kann NUL-Zeichen nicht speichern
+        if any('\x00' in wert for werte in request.POST.lists() for wert in werte[1]):
+            return fehlerantwort(request, "Die Eingabe enthält ein ungültiges Zeichen.")
         # Wer arbeitet, bleibt angemeldet: jeder Schreibzugriff verlaengert die Sitzung
         request.session.modified = True
         try:
@@ -109,5 +139,5 @@ def schreibzugriff(view):
                 return json_fehler("Der Einsatz ist beendet und kann nicht mehr geändert werden.", 403)
             raise
         except Eingabefehler as fehler:
-            return fehlerantwort(request, fehler)
+            return fehlerantwort(request, fehler, **fehler.weitere)
     return geprueft

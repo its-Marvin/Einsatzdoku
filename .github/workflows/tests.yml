@@ -42,7 +42,11 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-      - run: pip install -r requirements.txt
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      # Die Browsertests laufen nur mit PostgreSQL
+      - if: matrix.db == 'POSTGRES'
+        run: playwright install --with-deps chromium
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test --parallel
 

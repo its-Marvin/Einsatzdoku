@@ -28,6 +28,7 @@ Code, database and UI are German. Keep it that way.
 | Zug / ZugExtra | Own platoon (master data) / external unit entered by hand for one Einsatz |
 | Besatzung "0/1/8" | Strength: Zugführer / Gruppenführer / Mannschaft |
 | Atemschutz, AGT | Number of breathing apparatus wearers |
+| Aufgabe | Note or to-do of an Einsatz ("Notizen und Aufgaben"). A working aid: can be edited and ticked off, not in the PDF. Not a Meldung |
 | ÖEL (`oel`) | Local command view: many small sites within one large Einsatz |
 | Einsatzstelle, Einheit, Notiz | Site, unit it is assigned to, note on a site (only in ÖEL) |
 
@@ -43,6 +44,7 @@ doku/anmeldung.py     Login with throttling
 doku/pdf.py           PDF export (ReportLab)
 doku/tests.py         Feature tests
 doku/test_absicherung.py  Security, concurrency and robustness tests
+doku/test_browser.py  Browser tests with delayed and lost replies (Playwright)
 doku/static/doku/     JavaScript modules and CSS, no build step
 doku/templates/doku/  Pages; einsatz.html = links + mitte + rechts
 templates/            Login, password and error pages
@@ -65,6 +67,8 @@ docker run -d --rm --name edoku-pg -e POSTGRES_USER=doku -e POSTGRES_PASSWORD=te
 DB_TYPE=POSTGRES DB_HOST=127.0.0.1 DB_PORT=55432 DB_USER=doku DB_PASSWORD=test DB_NAME=doku python manage.py test
 ```
 
+The browser tests also need Postgres, plus `pip install -r requirements-dev.txt && playwright install chromium`. Without Playwright they are skipped, so check the number of skipped tests. `CHROMIUM=/path` uses an existing browser. Add one when you change how input is sent.
+
 `DB_PATH` selects another SQLite file, so you do not have to touch the developer's `db.sqlite3`. All environment variables are listed in `.env.example` and `einsatzdoku/env.py`.
 
 ## How live sync works
@@ -78,20 +82,25 @@ Consequences:
 - **`QuerySet.update()`, `bulk_create()` and raw SQL skip the signal.** Other devices will not see the change unless you call `EinsatzRevision.bump(einsatz_id)`.
 - A new model that belongs to an Einsatz goes into `VERSIONIERTE_MODELLE` and into `build_einsatz_state`.
 - `build_einsatz_state` reads the version **before** the data. Do not reorder this.
+- Saving master data (Zug, Ort, Stichwort, Fahrzeuge) raises the version of all running Einsätze.
+- The stream sends a `ping` event every 10 seconds. The browser replaces a stream that stays silent.
 - Live connections must not hold a database connection. `_events_pruefen` closes it on purpose.
-- On Postgres, connections come from a pool of at most 20 (`settings.py`). Anything that keeps one blocks other users.
+- On Postgres, connections come from a pool of at most 20 (`settings.py`). Anything that keeps one blocks other users. `pool_pruefen` removes dead ones after a database restart; do not use `CONN_HEALTH_CHECKS` instead, the first request then hangs.
 - No `GZipMiddleware`: it would buffer the stream. Use `@gzip_page` on single views.
 
 ## Rules for views
 
 - Every view has exactly one access decorator from `zugriff.py`: `lesezugriff`, `nur_angemeldet` or `schreibzugriff`. `schreibzugriff` also enforces POST and opens the transaction.
-- Anonymous reading depends on the setting `LesenOhneAnmeldung`. Involved persons and the PDF always need a login. This also applies to JSON.
+- Anonymous reading depends on the setting `LesenOhneAnmeldung`. Involved persons, Aufgaben and the PDF always need a login. This also applies to JSON.
 - Writes to an Einsatz start with `_offen(id)` (locks the row and rejects closed ones) or `_gesperrt(id)` (lock only). The lock is what prevents duplicates and lost updates between devices.
 - Save with `_speichern(obj)`, not `obj.save()`, so length and range rules are checked. Use `update_fields` when changing single fields of an Einsatz.
 - Report bad input with `raise Eingabefehler("German text for the user")`.
-- Look up child objects through their Einsatz (`_oel_objekt`), never by primary key alone.
+- Look up child objects through their Einsatz (`_objekt_im_einsatz`), never by primary key alone.
+- When a user edits an existing value, the browser sends the value it started from as `Vorher`. If the stored value is different by now, reject the write and name the current value. Never overwrite silently.
+- Never read an empty number as 0. An empty AGT field is an error.
+- The browser sends the user it was loaded for as `X-Benutzer`. `schreibzugriff` answers 409 if somebody else is logged in now.
 - Writes answer JSON when the request has `X-Requested-With: fetch`, otherwise with a redirect.
-- `Schluessel` is a UUID made by the browser. It makes retrying a Meldung or a new Einsatzstelle safe. A new Einsatz and ÖEL notes do not have one yet.
+- `Schluessel` is a UUID made by the browser. The same key with other content is an error, never a success. It makes retrying a Meldung or a new Einsatzstelle safe, also for a new Aufgabe. A new Einsatz and ÖEL notes do not have one yet.
 
 ## Rules for the frontend
 
@@ -99,6 +108,8 @@ Consequences:
 - Never use `innerHTML` with data. Create elements and set `textContent`.
 - Store raw text and escape on output only.
 - Use plain `{% static %}`; file names are hashed in production, including ES module imports.
+- A reply can arrive seconds later or never. After every `await senden(...)`, the user may have typed on, moved the focus or ticked something: check the current state, do not assume the old one.
+- Forms with class `js-live-form` or `js-eingabe` and fields with `data-live-field` are covered by the warning about unsaved input (`hatUngesendetes`). Give new inputs one of these.
 - Every input needs a label or `aria-label`, and a `maxlength` that matches the model.
 - `crypto.randomUUID()` is not available over plain HTTP, which many installations use.
 
@@ -108,4 +119,4 @@ The app migrates on container start, on installations nobody supervises. Migrati
 
 ## Deployment
 
-One image (`dockerfile`) behind Traefik with PostgreSQL (`compose.yml`), secrets in `.env`. Pushing a tag `v*` runs the tests and publishes to ghcr.io. The default version in `compose.yml` has to match the tag.
+One image (`dockerfile`) behind Traefik with PostgreSQL 18 (`compose.yml`), secrets in `.env`. Traefik has a fixed route in `compose.yml` and no access to Docker. Pushing a tag `v*` runs the tests and publishes to ghcr.io. The default version in `compose.yml` has to match the tag.

@@ -7,17 +7,23 @@
  * nicht gesendete Notizen bleiben erhalten.
  */
 import {subscribe, subscribeStatus, start, getState} from './state-store.js';
-import {initEingaben} from './formulare.js';
+import {hatUngesendetes, initEingaben} from './formulare.js';
 import {zeigeStatus} from './status.js';
 import {anfragen} from './api.js';
 import {hoeheAnpassen} from './basis.js';
 
 const EINGABEN = 'textarea, select';
 const WIEDERHOLUNG = 2000;
+// Länger hält auch eine offene Auswahlliste die Anzeige nicht auf
+const MAX_RUECKSICHT = 10000;
 
 let gezeigteVersion = null;
 let laeuft = false;
 let uhr = null;
+let auswahlSeit = null;
+let veraltet = false;
+let beendet = false;
+let status = null;
 
 function bereiche(dokument) {
     return Array.from(dokument.querySelectorAll('[data-oel-bereich]'));
@@ -94,14 +100,30 @@ function austauschen(neuesDokument) {
 
 /* Eine aufgeklappte Auswahlliste oder ein laufendes Absenden nicht stören */
 function beschaeftigt() {
-    return document.activeElement.matches('[data-oel-bereich] select')
+    if (!document.activeElement.matches('[data-oel-bereich] select')) {
+        auswahlSeit = null;
+    } else if (auswahlSeit === null) {
+        auswahlSeit = Date.now();
+    }
+    return (auswahlSeit !== null && Date.now() - auswahlSeit < MAX_RUECKSICHT)
         || document.querySelector('[data-oel-bereich] form[data-sendet]') !== null;
+}
+
+/* "Live" nur, wenn die Listen wirklich dem gemeldeten Stand entsprechen */
+function statusZeigen() {
+    const {zustand} = status;
+    zeigeStatus(veraltet && (zustand === 'live' || zustand === 'abfrage') ? {...status, zustand: 'veraltet'} : status);
+}
+
+/* Nach dem Einsatzende enthält die neue Fassung keine Eingabefelder mehr */
+function wuerdeEntwuerfeLoeschen(dokument) {
+    return document.forms.neue_Einheit && !dokument.querySelector('form[name=neue_Einheit]') && hatUngesendetes();
 }
 
 async function abgleichen() {
     const state = getState();
     window.clearTimeout(uhr);
-    if (laeuft || document.hidden || !state || state.version === gezeigteVersion) {
+    if (laeuft || beendet || document.hidden || !state || state.version === gezeigteVersion) {
         return;
     }
     laeuft = true;
@@ -111,7 +133,10 @@ async function abgleichen() {
             const {antwort, text} = await anfragen(window.location.pathname, {cache: 'no-store'});
             const dokument = new DOMParser().parseFromString(text, 'text/html');
             // Inzwischen kann jemand eine Auswahlliste geöffnet haben
-            if (antwort.ok && bereiche(dokument).length && !beschaeftigt()) {
+            if (antwort.ok && wuerdeEntwuerfeLoeschen(dokument)) {
+                // Es kommt nichts Neues mehr; formulare.js bietet das Neuladen an
+                beendet = true;
+            } else if (antwort.ok && bereiche(dokument).length && !beschaeftigt()) {
                 austauschen(dokument);
                 gezeigteVersion = version;
             }
@@ -120,13 +145,18 @@ async function abgleichen() {
         console.warn('ÖEL-Ansicht konnte nicht aktualisiert werden', err);
     }
     laeuft = false;
-    if (getState().version !== gezeigteVersion) {
+    veraltet = getState().version !== gezeigteVersion;
+    statusZeigen();
+    if (veraltet && !beendet) {
         uhr = window.setTimeout(abgleichen, WIEDERHOLUNG);
     }
 }
 
 initEingaben();
-subscribeStatus(zeigeStatus);
+subscribeStatus(neu => {
+    status = neu;
+    statusZeigen();
+});
 subscribe(abgleichen);
 document.addEventListener('visibilitychange', abgleichen);
 start();

@@ -74,7 +74,7 @@
 				<input id="EStellenName" data-erstes-feld name="Name" aria-label="Adresse oder Name" placeholder="Adresse oder Name" maxlength="50"
 					   value="{% if eingaben.neueEinsatzstelle %}{{ eingaben.Name|default:"" }}{% endif %}" required>
 				{% include "doku/_ortauswahl.html" %}
-				<input id="EStellenAnmerkungen" name="Anmerkungen" aria-label="Anmerkungen" placeholder="Anmerkungen" value="{{ eingaben.Anmerkungen|default:"" }}">
+				<input id="EStellenAnmerkungen" name="Anmerkungen" aria-label="Anmerkungen" placeholder="Anmerkungen" maxlength="{{ max_text }}" value="{{ eingaben.Anmerkungen|default:"" }}">
 				<input type="submit" value="Einsatzstelle hinzufügen">
 			</form>
 		</div>

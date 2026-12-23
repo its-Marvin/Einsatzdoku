@@ -659,7 +659,8 @@ class SchreibendeViewTests(EinsatzTestMixin, TestCase):
         daten = {'Nachname': "Schmidt", 'Vorname': "Anna",
                  'Rolle': "Eigentümerin", 'Notizen': "unverletzt"}
         self.client.post(reverse('doku:neuePerson', args=[self.einsatz.Nummer]), daten)
-        daten['Notizen'] = "an Rettungsdienst übergeben"
+        daten.update({'Notizen': "an Rettungsdienst übergeben", 'Vorher': "unverletzt",
+                      'Person': Person.objects.get().pk})
         self.client.post(reverse('doku:neuePerson', args=[self.einsatz.Nummer]), daten)
         self.assertEqual(Person.objects.count(), 1)
         self.assertEqual(Person.objects.get().Notizen, "an Rettungsdienst übergeben")
@@ -680,11 +681,11 @@ class SchreibendeViewTests(EinsatzTestMixin, TestCase):
             Funkname="MST 1/44", Ort=self.ort, Typ="HLF 20", Zug=self.zug)
         url = reverse('doku:neuesFahrzeug', args=[self.einsatz.Nummer])
         self.client.post(url, {'Name': fahrzeugtyp.pk, 'Besatzung': "0/1/5", 'Atemschutz': "4"})
-        self.client.post(url, {'Name': fahrzeugtyp.pk, 'Besatzung': "0/1/8", 'Atemschutz': ""})
+        self.client.post(url, {'Name': fahrzeugtyp.pk, 'Besatzung': "0/1/8", 'Atemschutz': "0"})
         self.assertEqual(Fahrzeug.objects.count(), 1)
         fahrzeug = Fahrzeug.objects.get()
         self.assertEqual(fahrzeug.Mannschaft, 8)
-        self.assertEqual(fahrzeug.Atemschutz, 0, "Leeres AGT-Feld muss zu 0 werden")
+        self.assertEqual(fahrzeug.Atemschutz, 0)
 
     def test_fahrzeug_mit_ungueltiger_besatzung(self):
         fahrzeugtyp = Fahrzeuge.objects.create(

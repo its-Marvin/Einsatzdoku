@@ -10,13 +10,15 @@
  * Zurückkehren neu abgeglichen.
  */
 import {ladeJson} from './api.js';
-import {anmeldeHinweis, schliesse} from './toast.js';
+import {anmeldeHinweis, benutzerHinweis, schliesse} from './toast.js';
 
 const ABFRAGE_INTERVALL = 3000;
 // Auch bei offenem Stream regelmäßig prüfen: ein abgerissenes WLAN meldet der
 // Browser sonst erst nach Minuten. Dank ETag kostet das fast nichts.
 const KONTROLL_INTERVALL = 20000;
 const MAX_WARTEZEIT = 30000;
+// Der Server sendet alle zehn Sekunden ein Lebenszeichen (SSE_PING_INTERVAL)
+const MAX_STILLE = 25000;
 
 const zuhoerer = new Set();
 const statusZuhoerer = new Set();
@@ -25,6 +27,8 @@ let state = null;
 let etag = null;
 let quelle = null;
 let quelleOffen = false;
+let lebenszeichen = 0;
+let gemeldeterBenutzer = null;
 let abfrageUhr = null;
 let verbindungsUhr = null;
 let wartezeit = 1000;
@@ -89,9 +93,15 @@ async function einmalLaden() {
     if (ergebnis.status === 'neu') {
         // Sitzung abgelaufen, aber Lesen ohne Anmeldung ist erlaubt: der Server
         // liefert dann einen gekürzten Stand, der hier nicht hingehört
-        if (ergebnis.daten.angemeldet === false && 'angemeldet' in document.body.dataset) {
+        const erwartet = document.body.dataset.benutzer;
+        const benutzer = ergebnis.daten.benutzer;
+        if (erwartet && !benutzer) {
             abgemeldet(null);
             return;
+        }
+        if (erwartet && String(benutzer.pk) !== erwartet && gemeldeterBenutzer !== benutzer.pk) {
+            gemeldeterBenutzer = benutzer.pk;
+            benutzerHinweis(benutzer);
         }
         const geaendert = !state || ergebnis.daten.version !== state.version;
         state = ergebnis.daten;
@@ -134,7 +144,14 @@ export function refresh() {
 function abfrageTakten() {
     window.clearTimeout(abfrageUhr);
     if (!document.hidden) {
-        abfrageUhr = window.setTimeout(() => refresh().finally(abfrageTakten),
+        abfrageUhr = window.setTimeout(() => {
+            if (quelleOffen && Date.now() - lebenszeichen > MAX_STILLE) {
+                // Verbindung steht, liefert aber nichts mehr
+                streamSchliessen();
+                verbindenPlanen();
+            }
+            refresh().finally(abfrageTakten);
+        },
             quelleOffen ? KONTROLL_INTERVALL : ABFRAGE_INTERVALL);
     }
 }
@@ -175,14 +192,18 @@ function verbinden() {
     }
     const neu = new EventSource('/' + getEinsatzId() + '/events?version=' + (state ? state.version : 0));
     quelle = neu;
+    const lebt = () => { lebenszeichen = Date.now(); };
+    neu.addEventListener('ping', lebt);
     neu.onopen = () => {
         quelleOffen = true;
+        lebt();
         wartezeit = 1000;
         abfrageTakten();
         // Zwischen letztem Stand und Verbindungsaufbau kann etwas passiert sein
         refresh();
     };
     neu.addEventListener('change', event => {
+        lebt();
         if (!state || JSON.parse(event.data).version !== state.version) {
             refresh();
         }
@@ -215,7 +236,9 @@ function pausieren() {
     verbindungsUhr = null;
 }
 
+/* Schaltet die Warnung ab, dass die Live-Ansicht nicht läuft (_status.html) */
 export function start() {
+    document.documentElement.classList.add('live-bereit');
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
             pausieren();

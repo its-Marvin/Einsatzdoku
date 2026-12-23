@@ -1,0 +1,4 @@
+# Zusaetzlich fuer die Browsertests (doku/test_browser.py), danach einmalig:
+#   playwright install --with-deps chromium
+-r requirements.txt
+playwright~=1.66

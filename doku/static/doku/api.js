@@ -6,6 +6,10 @@
  * kann gespeichert sein oder auch nicht).
  */
 const ZEITLIMIT = 15000;
+// Grenze der Browser für Anfragen, die das Verlassen der Seite überdauern
+const MAX_KEEPALIVE = 60000;
+
+const laufend = new Set();
 
 function csrfToken() {
     // Der Cookie ist aktueller als das Formularfeld, z.B. nach einer
@@ -68,9 +72,29 @@ export async function ladeJson(url, etag = null) {
 
 /*
  * POST. Ergebnis: {status: 'ok', daten} | {status: 'abgelehnt', text}
- * | {status: 'abgemeldet', login} | {status: 'unklar'}
+ * | {status: 'abgemeldet', login} | {status: 'benutzerwechsel', benutzer}
+ * | {status: 'unklar'}
  */
-export async function senden(url, felder) {
+export function senden(url, felder) {
+    const versand = uebertragen(url, felder);
+    laufend.add(versand);
+    versand.finally(() => laufend.delete(versand));
+    return versand;
+}
+
+export function wirdGesendet() {
+    return laufend.size > 0;
+}
+
+/* Wartet, bis alle begonnenen Übertragungen beantwortet und ausgewertet sind */
+export async function alleGesendet() {
+    while (laufend.size) {
+        await Promise.allSettled(laufend);
+        await new Promise(fertig => window.setTimeout(fertig, 0));
+    }
+}
+
+async function uebertragen(url, felder) {
     const inhalt = new URLSearchParams();
     for (const [name, wert] of felder) {
         // Das Token steht im Kopf; das Formularfeld hätte sonst Vorrang
@@ -78,17 +102,24 @@ export async function senden(url, felder) {
             inhalt.append(name, wert);
         }
     }
+    const kopf = {
+        'X-CSRFToken': csrfToken(),
+        'X-Requested-With': 'fetch',
+        'Accept': 'application/json'
+    };
+    // Für wen die Seite geladen wurde; der Server lehnt ab, wenn inzwischen
+    // jemand anderes angemeldet ist
+    if (document.body.dataset.benutzer) {
+        kopf['X-Benutzer'] = document.body.dataset.benutzer;
+    }
     let antwort;
     let daten;
     try {
         const ergebnis = await anfragen(url, {
             method: 'POST',
             body: inhalt,
-            headers: {
-                'X-CSRFToken': csrfToken(),
-                'X-Requested-With': 'fetch',
-                'Accept': 'application/json'
-            }
+            headers: kopf,
+            keepalive: inhalt.toString().length < MAX_KEEPALIVE
         });
         antwort = ergebnis.antwort;
         daten = alsJson(ergebnis.text);
@@ -98,11 +129,14 @@ export async function senden(url, felder) {
     if (antwort.status === 401) {
         return {status: 'abgemeldet', login: daten && daten.login};
     }
+    if (antwort.status === 409 && daten && daten.benutzer) {
+        return {status: 'benutzerwechsel', benutzer: daten.benutzer};
+    }
     if (antwort.ok && daten && daten.ok) {
         return {status: 'ok', daten};
     }
     if (antwort.status >= 500 || antwort.ok) {
         return {status: 'unklar'};
     }
-    return {status: 'abgelehnt', text: (daten && daten.error) || 'Die Eingabe konnte nicht gespeichert werden.'};
+    return {status: 'abgelehnt', daten: daten || {}, text: (daten && daten.error) || 'Die Eingabe konnte nicht gespeichert werden.'};
 }

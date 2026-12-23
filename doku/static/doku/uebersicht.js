@@ -189,4 +189,6 @@ async function takten() {
 
 document.addEventListener('visibilitychange', takten);
 window.addEventListener('online', takten);
+// Schaltet die Warnung ab, dass die Live-Ansicht nicht läuft (_status.html)
+document.documentElement.classList.add('live-bereit');
 takten();

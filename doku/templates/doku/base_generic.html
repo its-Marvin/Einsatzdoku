@@ -10,7 +10,7 @@
 	<script type="module" src="{% static 'doku/basis.js' %}"></script>
 	{% block scripts %}{% endblock %}
 </head>
-<body{% if einsatz %} data-einsatz-id="{{ einsatz.Nummer }}"{% endif %}{% if autor %} data-angemeldet{% endif %}>
+<body{% if einsatz %} data-einsatz-id="{{ einsatz.Nummer }}"{% endif %}{% if autor %} data-benutzer="{{ autor.pk|stringformat:"d" }}"{% endif %}>
 	<a class="Sprunglink" href="#inhalt">Zum Inhalt springen</a>
 	<header class="topmenu{% if training %} Training{% endif %}">
 		<div class="header linkesModul">
@@ -48,7 +48,7 @@
 		{% if autor %}
 			<nav class="dropdown" aria-label="Benutzermenü">
 				<button type="button" class="dropbtn" data-menue="menue-benutzer"
-						aria-expanded="false" aria-controls="menue-benutzer"><b>Angemeldet:</b> {{ autor_name }} <span aria-hidden="true">▾</span></button>
+						aria-expanded="false" aria-controls="menue-benutzer"><b>Angemeldet:</b> <span id="autor-name">{{ autor_name }}</span> <span aria-hidden="true">▾</span></button>
 				<div class="dropdown-content" id="menue-benutzer">
 					{% if einsatz %}
 						<a href="{% url 'doku:einsatzPDFExport' einsatz.Nummer %}">PDF exportieren</a>

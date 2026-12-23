@@ -27,6 +27,8 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from .models import zeitzusatz
+
 # --- Farben (entsprechen dem bisherigen HTML/CSS-Layout) ---------------------
 FARBE_TEXT = colors.HexColor("#333333")
 FARBE_LABEL = colors.HexColor("#666666")
@@ -79,6 +81,8 @@ _schriften_laden()
 # Ein Textblock muss immer auf eine Seite passen, sonst bricht ReportLab ab
 MAX_BLOCK_ZEICHEN = 1200
 MAX_BLOCK_ZEILEN = 25
+# Etwas weniger als die nutzbare Seitenhoehe abzueglich Kopf der Meldung
+MAX_BLOCK_HOEHE = SEITE[1] - RAND_OBEN - RAND_UNTEN - 3 * cm
 
 
 def _textbloecke(text):
@@ -100,6 +104,23 @@ def _textbloecke(text):
                 break
     bloecke.append("\n".join(zeilen))
     return bloecke
+
+
+def _passende_absaetze(text, stil, breite):
+    """Absaetze, die sicher auf eine Seite passen.
+
+    Die Zeichenzahl allein genuegt nicht: sehr breite Woerter fuellen auch mit
+    wenigen Zeichen je eine ganze Zeile.
+    """
+    absatz = _p(text, stil)
+    if absatz.wrap(breite, SEITE[1])[1] <= MAX_BLOCK_HOEHE or len(text) < 2:
+        return [absatz]
+    mitte = len(text) // 2
+    trennung = max(text.rfind(" ", 1, mitte), text.rfind("\n", 1, mitte))
+    if trennung > 0:
+        return (_passende_absaetze(text[:trennung], stil, breite)
+                + _passende_absaetze(text[trennung + 1:], stil, breite))
+    return _passende_absaetze(text[:mitte], stil, breite) + _passende_absaetze(text[mitte:], stil, breite)
 
 
 def _styles():
@@ -165,9 +186,9 @@ def _lokal(dt, fmt='%d.%m.%Y %H:%M'):
     """Formatiert ein (ggf. aware) datetime in der konfigurierten Zeitzone."""
     if dt is None:
         return ""
-    if timezone.is_aware(dt):
-        dt = timezone.localtime(dt)
-    return dt.strftime(fmt)
+    if timezone.is_naive(dt):
+        return dt.strftime(fmt)
+    return timezone.localtime(dt).strftime(fmt) + (zeitzusatz(dt) if '%H' in fmt else "")
 
 
 def _p(text, style):
@@ -360,10 +381,11 @@ def _meldungsblock(meldung, s):
     ]))
 
     stil = s['meldung_wichtig'] if wichtig else s['meldung']
-    erster, *weitere = _textbloecke(meldung.Inhalt)
+    erster, *weitere = [absatz for block in _textbloecke(meldung.Inhalt)
+                        for absatz in _passende_absaetze(block, stil, INHALTSBREITE - 16)]
     # Jeder Block ist eine eigene Tabellenzeile; nur zwischen Zeilen kann eine
     # Tabelle auf die naechste Seite umbrechen
-    zeilen = [[[kopf, _p(erster, stil)]]] + [[_p(block, stil)] for block in weitere]
+    zeilen = [[[kopf, erster]]] + [[absatz] for absatz in weitere]
 
     block = Table(zeilen, colWidths=[INHALTSBREITE])
     block.setStyle(TableStyle([

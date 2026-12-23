@@ -20,6 +20,22 @@ def _liste(key, default=""):
     return [teil.strip() for teil in os.environ.get(key, default).split(",") if teil.strip()]
 
 
+def _origins(key):
+    """Origins mit Schema. Ein Tippfehler darf den Start nicht verhindern."""
+    origins = []
+    for eintrag in _liste(key):
+        if eintrag.startswith(("https://", "http://")):
+            origins.append(eintrag)
+        elif "://" not in eintrag:
+            print(f"WARNUNG: {key}: Bei '{eintrag}' fehlt das Schema, verwendet wird 'https://{eintrag}'. "
+                  "Bitte in der .env korrigieren.", file=sys.stderr)
+            origins.append("https://" + eintrag)
+        else:
+            print(f"WARNUNG: {key}: '{eintrag}' ist ungueltig und wird ignoriert. "
+                  "Erwartet wird z.B. https://elw.example.de", file=sys.stderr)
+    return origins
+
+
 DJANGO_SECRET = os.environ.get("DJANGO_SECRET")
 if not DJANGO_SECRET:
     invalid_configuration("DJANGO_SECRET")
@@ -28,9 +44,11 @@ DJANGO_DEBUG = _bool("DJANGO_DEBUG")
 # Erlaubte Hostnamen, z.B. "elw.example.de,192.168.1.10"
 ALLOWED_HOSTS = _liste("DJANGO_ALLOWED_HOSTS") or ["*"]
 # Vollstaendige Origins inkl. Schema, z.B. "https://elw.example.de"
-CSRF_TRUSTED_ORIGINS = _liste("DJANGO_CSRF_TRUSTED_ORIGINS")
+CSRF_TRUSTED_ORIGINS = _origins("DJANGO_CSRF_TRUSTED_ORIGINS")
 # Nur aktivieren, wenn die App ausschliesslich ueber einen HTTPS-Proxy erreichbar ist
 BEHIND_TLS_PROXY = _bool("DJANGO_BEHIND_TLS_PROXY")
+# Nur dann ist X-Forwarded-For vertrauenswuerdig (Begrenzung der Anmeldeversuche)
+BEHIND_PROXY = _bool("DJANGO_BEHIND_PROXY", BEHIND_TLS_PROXY)
 
 DB_TYPE = os.environ.get("DB_TYPE", "SQLite")
 # Pfad der SQLite-Datei (leer = db.sqlite3 im Projektverzeichnis)

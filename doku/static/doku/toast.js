@@ -66,3 +66,19 @@ export function anmeldeHinweis(login) {
         aktion: {text: 'Anmelden', href: login || '/Benutzer/login/'}
     });
 }
+
+/* Im selben Browser hat sich jemand anderes angemeldet, der Text steht noch da */
+export function benutzerHinweis({pk, name}) {
+    toast('In diesem Browser ist jetzt ' + name + ' angemeldet. Neue Eingaben auf dieser Seite würden unter diesem Namen gespeichert und werden deshalb angehalten.', {
+        art: 'fehler',
+        schluessel: 'benutzer',
+        aktion: {
+            text: 'Als ' + name + ' weiterarbeiten',
+            klick: () => {
+                document.body.dataset.benutzer = pk;
+                document.getElementById('autor-name').textContent = name;
+                schliesse('benutzer');
+            }
+        }
+    });
+}

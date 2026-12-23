@@ -1,11 +1,12 @@
 /*
- * Einsatzansicht: hält Meldungen, Stärken, Fahrzeuge, Personen und Grunddaten
- * auf dem Stand des zentralen Stores (state-store.js).
+ * Einsatzansicht: hält Meldungen, Stärken, Fahrzeuge, Personen, Aufgaben und
+ * Grunddaten auf dem Stand des zentralen Stores (state-store.js).
  */
 import {subscribe, subscribeStatus, start} from './state-store.js';
 import {initEingaben} from './formulare.js';
 import {zeigeStatus} from './status.js';
 import {toast} from './toast.js';
+import {renderAufgaben} from './aufgaben.js';
 
 const HERVORHEBUNG = 6000;
 const ZEITZONE = 'Europe/Berlin';
@@ -14,6 +15,7 @@ const tagFormat = new Intl.DateTimeFormat('de-DE',
     {day: '2-digit', month: '2-digit', year: 'numeric', timeZone: ZEITZONE});
 const zeitFormat = new Intl.DateTimeFormat('de-DE',
     {hour: '2-digit', minute: '2-digit', timeZone: ZEITZONE});
+const zonenFormat = new Intl.DateTimeFormat('de-DE', {timeZoneName: 'short', timeZone: ZEITZONE});
 
 /* Element mit Klasse und Text; Daten landen immer in textContent */
 function neu(tag, klasse, text) {
@@ -33,10 +35,18 @@ function textSetzen(element, text) {
     }
 }
 
+/* " MESZ"/" MEZ" in der doppelten Stunde bei der Umstellung auf Winterzeit */
+function zeitzusatz(zeitpunkt) {
+    const uhr = zeitFormat.format(zeitpunkt);
+    const doppelt = [-1, 1].some(richtung =>
+        zeitFormat.format(new Date(zeitpunkt.getTime() + richtung * 3600000)) === uhr);
+    return doppelt ? ' ' + zonenFormat.formatToParts(zeitpunkt).find(teil => teil.type === 'timeZoneName').value : '';
+}
+
 function zeitText(iso) {
     const zeitpunkt = new Date(iso);
     const tag = tagFormat.format(zeitpunkt);
-    const uhr = zeitFormat.format(zeitpunkt);
+    const uhr = zeitFormat.format(zeitpunkt) + zeitzusatz(zeitpunkt);
     return tag === tagFormat.format(new Date()) ? uhr : tag + ' ' + uhr;
 }
 
@@ -151,12 +161,31 @@ function renderFahrzeuge(state) {
 // ---------------------------------------------------------------------------
 // Beteiligte Personen
 // ---------------------------------------------------------------------------
+/* Mit gesetzter "Person" ändert das Formular diese, sonst legt es eine neue an */
+function personenmodus(person) {
+    const form = document.forms.neue_Person;
+    form.elements.Person.value = person ? person.pk : '';
+    form.elements.Vorher.value = person ? person.Notizen : '';
+    form.elements.Nachname.readOnly = Boolean(person);
+    form.elements.Vorname.readOnly = Boolean(person);
+    form.querySelector('[type=submit]').value = person ? 'Änderung speichern' : 'Hinzufügen';
+    form.querySelector('[type=reset]').hidden = !person;
+}
+
 function personUebernehmen(person) {
     const felder = document.forms.neue_Person.elements;
     ['Nachname', 'Vorname', 'Rolle', 'Notizen'].forEach(name => {
         felder[name].value = person[name];
     });
+    personenmodus(person);
     felder.Notizen.focus();
+}
+
+function initPersonen() {
+    const form = document.forms.neue_Person;
+    if (form) {
+        form.addEventListener('reset', () => personenmodus(null));
+    }
 }
 
 function renderPersonen(state) {
@@ -190,15 +219,18 @@ function renderPersonen(state) {
 // ---------------------------------------------------------------------------
 // Bedienhilfen
 // ---------------------------------------------------------------------------
-/* Stärke "0/1/5": Schrägstriche ergänzen und am Ende ins nächste Feld gehen */
+/*
+ * Stärke "0/1/5": Schrägstriche ergänzen. Mehr als drei Ziffern bleiben
+ * unverändert stehen und werden beim Absenden bemängelt. Weder abschneiden
+ * noch ins nächste Feld springen: aus "0/1/12" würde sonst 0/1/1 mit 2 AGT.
+ */
 function initBesatzung() {
     document.querySelectorAll('[data-besatzung]').forEach(feld => {
-        feld.addEventListener('input', event => {
-            const amEnde = feld.selectionStart === feld.value.length;
-            feld.value = feld.value.replace(/[^0-9]/g, '').slice(0, 3).split('').join('/');
-            // Nur beim Tippen weiterspringen, nicht beim Zurückkehren mit Tab
-            if (amEnde && feld.value.length === feld.maxLength && !(event.inputType || '').startsWith('delete')) {
-                feld.form.elements.Atemschutz.focus();
+        feld.addEventListener('input', () => {
+            const ziffern = feld.value.replace(/[^0-9]/g, '');
+            const neu = ziffern.length <= 3 ? ziffern.split('').join('/') : feld.value;
+            if (feld.value !== neu) {
+                feld.value = neu;
             }
         });
     });
@@ -242,8 +274,9 @@ function initFokus() {
 initEingaben();
 initFokus();
 initBesatzung();
+initPersonen();
 initZugauswahl();
 initAutoPdf();
 subscribeStatus(zeigeStatus);
-[renderMeldungen, renderGrunddaten, renderFahrzeuge, renderPersonen].forEach(subscribe);
+[renderMeldungen, renderGrunddaten, renderFahrzeuge, renderPersonen, renderAufgaben].forEach(subscribe);
 start();

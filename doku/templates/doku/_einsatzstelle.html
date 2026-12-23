@@ -24,7 +24,7 @@
 		<form name="neueNotiz" class="js-live-form" action="{% url 'doku:neueNotiz' einsatz.Nummer stelle.pk %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob die Notiz gespeichert wurde. Bitte zuerst in der Liste nachsehen.">
 			{% csrf_token %}
-			<textarea name="Notiz" rows="1" aria-label="Neue Notiz" placeholder="neue Notiz hinzufügen" required></textarea>
+			<textarea name="Notiz" rows="1" aria-label="Neue Notiz" placeholder="neue Notiz hinzufügen" maxlength="{{ max_text }}" required></textarea>
 			<input type="submit" value="Notiz hinzufügen">
 		</form>
 		{% endif %}

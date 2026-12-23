@@ -3,10 +3,11 @@
  *   verbinde     - noch kein Stand geladen
  *   live         - Änderungen kommen von selbst an
  *   abfrage      - Stand ist aktuell, wird aber nur regelmäßig abgefragt
+ *   veraltet     - Server erreichbar, aber die Anzeige hinkt noch hinterher
  *   unterbrochen - angezeigter Stand kann veraltet sein
  *   abgemeldet   - Sitzung abgelaufen
  */
-const SYMBOLE = {verbinde: '…', live: '●', abfrage: '◐', unterbrochen: '⚠', abgemeldet: '⚠'};
+const SYMBOLE = {verbinde: '…', live: '●', abfrage: '◐', veraltet: '⚠', unterbrochen: '⚠', abgemeldet: '⚠'};
 
 export function zeigeStatus({zustand, stand}) {
     const anzeige = document.getElementById('verbindungsstatus');
@@ -17,6 +18,7 @@ export function zeigeStatus({zustand, stand}) {
         verbinde: 'Verbindung wird aufgebaut',
         live: 'Live',
         abfrage: 'Live (regelmäßige Abfrage)',
+        veraltet: 'Anzeige nicht aktuell',
         unterbrochen: 'Verbindung unterbrochen' + zusatz,
         abgemeldet: 'Abgemeldet' + zusatz
     }[zustand];

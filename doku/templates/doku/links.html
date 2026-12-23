@@ -73,11 +73,15 @@
 		<form id="neue_Person" name="neue_Person" class="js-live-form" action="{% url 'doku:neuePerson' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob die Person gespeichert wurde. Erneutes Absenden ist unschädlich, sie wird nicht doppelt angelegt.">
 			{% csrf_token %}
+			<!-- Nur gesetzt, wenn eine vorhandene Person geändert wird (einsatz-live.js) -->
+			<input type="hidden" name="Person" value="">
+			<input type="hidden" name="Vorher" value="">
 			<input name="Nachname" data-erstes-feld aria-label="Nachname" placeholder="Nachname" maxlength="50" required>
 			<input name="Vorname" aria-label="Vorname" placeholder="Vorname" maxlength="50" required>
 			<input name="Rolle" aria-label="Rolle" placeholder="Rolle" maxlength="50" required>
 			<input name="Notizen" aria-label="Notizen" placeholder="Notizen (z.B. Adresse)" maxlength="200">
-			<input type="submit" value="Hinzufügen / Ändern">
+			<input type="submit" value="Hinzufügen">
+			<button type="reset" class="Knopf" hidden>Abbrechen</button>
 		</form>
 		{% endif %}
 		{% if autor %}

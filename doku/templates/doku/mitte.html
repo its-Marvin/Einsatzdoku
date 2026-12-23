@@ -16,7 +16,7 @@
 						<option value="{{ Zug.Name }}: "{% if vorgabe_zug and Zug.pk == vorgabe_zug.pk %} selected{% endif %}>{{ Zug.Name }}</option>
 					{% endfor %}
 				</select>
-				<input id="MeldungInhalt" name="Inhalt" aria-label="Neue Meldung" placeholder="Neue Meldung" data-erstes-feld required>
+				<input id="MeldungInhalt" name="Inhalt" aria-label="Neue Meldung" placeholder="Neue Meldung" maxlength="{{ max_meldung }}" data-erstes-feld required>
 			</div>
 			<div class="Bestaetigung">
 				<label class="Haken"><input name="Wichtig" type="checkbox"><span>Wichtig</span></label>
@@ -32,7 +32,7 @@
 	<ol id="Meldungsliste" aria-live="polite" aria-relevant="additions">
 		{% for m in alle_Meldungen %}
 		<li class="Meldung{% if m.Wichtig %} Wichtig{% endif %}" data-pk="{{ m.pk }}"{% if m.Zug and not m.Wichtig %} style="background-color: {{ m.Zug.Farbe }}"{% endif %}>
-			<time class="Meldung-zeit" datetime="{{ m.Erstellt|date:"c" }}">{% if m.Erstellt|date:"Y-m-d" == heute %}{{ m.Erstellt|date:"H:i" }}{% else %}{{ m.Erstellt|date:"d.m.Y H:i" }}{% endif %}</time>
+			<time class="Meldung-zeit" datetime="{{ m.Erstellt|date:"c" }}">{% if m.Erstellt|date:"Y-m-d" == heute %}{{ m.Erstellt|date:"H:i" }}{% else %}{{ m.Erstellt|date:"d.m.Y H:i" }}{% endif %}{{ m.getZeitzusatz }}</time>
 			<span class="Meldung-text">{{ m.Inhalt }}</span>
 			<strong class="Meldung-marke">{% if m.Wichtig %}Wichtig{% endif %}</strong>
 			<span class="Meldung-autor">{% firstof m.Autor.get_full_name m.Autor.get_username %}</span>

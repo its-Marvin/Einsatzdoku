@@ -23,6 +23,8 @@ li { padding: 3pt 0; background: none !important; color: #000; border-bottom: 1p
 .Mitteltitel { font-size: 14pt; text-align: left; }
 .Meldung { grid-template-columns: 32mm 1fr 20mm 35mm; }
 .Meldung-autor { grid-column: auto; font-size: 100%; }
+.Aufgabe.bearbeitet > :not(form):not(button) { display: revert; }
+.Aufgabe > input { width: 11pt; height: 11pt; }
 .SummePersonal, .SummePersonal.Gesamt { justify-content: flex-start; }
 
 /* Grunddaten: Eingabefelder wie Text */

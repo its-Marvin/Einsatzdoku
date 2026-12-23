@@ -27,6 +27,7 @@ if '*' not in ALLOWED_HOSTS:
 
 CSRF_TRUSTED_ORIGINS = env.CSRF_TRUSTED_ORIGINS
 CSRF_FAILURE_VIEW = 'doku.views.csrf_fehler'
+HINTER_PROXY = env.BEHIND_PROXY
 
 if env.BEHIND_TLS_PROXY:
     # Der Proxy muss X-Forwarded-Proto selbst setzen (Traefik macht das)

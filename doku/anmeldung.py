@@ -3,6 +3,8 @@ import hashlib
 import ipaddress
 
 from django import forms
+from django.conf import settings
+from django.contrib.admin.forms import AdminAuthenticationForm
 from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import AuthenticationForm
 from django.contrib.auth.views import LoginView
@@ -17,8 +19,11 @@ def client_ip(request):
     """IP des Clients; hinter einem Reverse-Proxy aus X-Forwarded-For.
 
     Ausgewertet wird nur der letzte Eintrag, den der eigene Proxy angehaengt hat.
+    Ohne Proxy koennte jeder den Kopf selbst setzen und die Begrenzung umgehen.
     """
     ip = request.META.get('REMOTE_ADDR') or ''
+    if not settings.HINTER_PROXY:
+        return ip
     weitergeleitet = request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[-1].strip()
     try:
         if weitergeleitet and ipaddress.ip_address(ip).is_private:
@@ -59,6 +64,10 @@ class AnmeldeForm(AuthenticationForm):
             raise
         cache.delete(schluessel)
         return ergebnis
+
+
+class AdminAnmeldeForm(AnmeldeForm, AdminAuthenticationForm):
+    """Anmeldung im Adminbereich: gleiche Begrenzung, nur fuer Mitarbeiter-Konten."""
 
 
 class Anmeldung(LoginView):

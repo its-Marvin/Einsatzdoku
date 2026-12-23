@@ -31,12 +31,26 @@ def lese_versionen(einsatz_ids):
     except Exception:
         # Defekte Verbindung verwerfen, die naechste Abfrage oeffnet eine neue
         verbindung_freigeben()
+        pool_pruefen()
         raise
 
 
 def verbindung_freigeben():
     """Muss im Waechter-Thread laufen: `connection` ist je Thread eine andere."""
     connection.close()
+
+
+def pool_pruefen():
+    """Ersetzt defekte Verbindungen im Pool, z.B. nach einem Neustart der Datenbank.
+
+    Der Pool gibt sie sonst einzeln heraus und jede laesst eine Eingabe scheitern.
+    """
+    try:
+        if connection.vendor == 'postgresql' and connection.pool:
+            connection.pool.check()
+    except Exception:
+        # Reine Vorsorge, darf die eigentliche Fehlerantwort nicht verhindern
+        logger.exception("Pool der Datenbankverbindungen konnte nicht geprueft werden")
 
 
 class Abo:
