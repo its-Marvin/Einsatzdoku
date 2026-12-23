@@ -91,6 +91,7 @@ Consequences:
 ## Rules for views
 
 - Every view has exactly one access decorator from `zugriff.py`: `lesezugriff`, `nur_angemeldet` or `schreibzugriff`. `schreibzugriff` also enforces POST and opens the transaction.
+- Exceptions without a decorator from there: `healthz` and `logo` (the logo is also on the login page).
 - Anonymous reading depends on the setting `LesenOhneAnmeldung`. Involved persons, Aufgaben and the PDF always need a login. This also applies to JSON.
 - Writes to an Einsatz start with `_offen(id)` (locks the row and rejects closed ones) or `_gesperrt(id)` (lock only). The lock is what prevents duplicates and lost updates between devices.
 - Save with `_speichern(obj)`, not `obj.save()`, so length and range rules are checked. Use `update_fields` when changing single fields of an Einsatz.
@@ -104,6 +105,8 @@ Consequences:
 - The browser sends the user it was loaded for as `X-Benutzer`. `schreibzugriff` answers 409 if somebody else is logged in now.
 - Writes answer JSON when the request has `X-Requested-With: fetch`, otherwise with a redirect.
 - `Schluessel` is a UUID made by the browser. The same key with other content is an error, never a success (exception: an Aufgabe, its text may have been edited since). It makes retrying a Meldung or a new Einsatzstelle safe, also for a new Aufgabe. The browser keeps one key per content until a save is confirmed. Check the key before checking for the end of the Einsatz. A new Einsatz and ÖEL notes do not have one yet.
+
+- The uploaded logo is stored in the database (`Logo`), not on disk: the container has no volume for uploads. `forms.logo_als_png` rewrites every image as PNG; never store or serve an upload unchanged, and no SVG.
 
 ## Rules for the frontend
 

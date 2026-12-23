@@ -15,7 +15,7 @@ from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.db import connection
 from django.test import Client
 
-from doku.models import Aufgabe, Einheiten, Einsatz, Einsatzstellen, Einstellungen, Fahrzeug, Fahrzeuge, Meldung, Person
+from doku.models import Aufgabe, Einheiten, Einsatz, Einsatzstellen, Einstellungen, Fahrzeug, Fahrzeuge, Meldung, Person, ZugExtra
 from doku.tests import EinsatzTestMixin
 
 try:
@@ -748,6 +748,18 @@ class BrowserTests(EinsatzTestMixin, StaticLiveServerTestCase):
         expect(self.seite.locator('#Staerkeliste')).to_contain_text("0/1/12 (2 AGT)")
         form.locator('input[type=submit]').click()
         expect(toasts).to_contain_text("wurde inzwischen 0/1/12 (2 AGT) eingetragen")
+
+    def test_staerke_senden_bevor_der_erste_stand_geladen_ist(self):
+        """Bei langsamer Verbindung dauert das viele Sekunden; es ist kein Konflikt."""
+        self.seite.route("**/state", lambda route: None)
+        self.seite.reload()
+        self.fahrzeug_senden("MST 1/44", "0/1/8", "3")
+        self.warten_auf(lambda: Fahrzeug.objects.get().Mannschaft == 8, "Faelschlich als Konflikt abgelehnt")
+        form = self.seite.locator('form[name=neuer_Zug]')
+        for name, wert in (('Name', "Rettungsdienst"), ('Besatzung', "0/0/9"), ('Atemschutz', "0")):
+            form.locator(f'[name={name}]').fill(wert)
+        form.locator('input[type=submit]').click()
+        self.warten_auf(lambda: ZugExtra.objects.get().Mannschaft == 9, "Faelschlich als Konflikt abgelehnt")
 
     def test_person_zuruecknehmen_nach_verlorener_antwort(self):
         form = self.seite.locator('form[name=neue_Person]')

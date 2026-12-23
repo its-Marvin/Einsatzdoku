@@ -2,27 +2,32 @@
 import asyncio
 import datetime
 import importlib
+import io
 import json
 import os
+import re
 import threading
 from unittest import mock, skipUnless
 
 from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, transaction
 from django.db.models import ProtectedError
+from django.templatetags.static import static
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
+from PIL import Image
 
 from doku import live, pdf
 from doku.anmeldung import MAX_FEHLVERSUCHE
 from doku.forms import ZugForm
 from doku.models import (
     Aufgabe, Einheiten, Einsatz, EinsatzRevision, Einsatzstellen, Einsatzstellen_Notizen, Einstellungen, Fahrzeug, Fahrzeuge,
-    Meldung, Ort, Person, Zug, ZugExtra,
+    Logo, Meldung, Ort, Person, Zug, ZugExtra,
 )
 from doku.pdf import MAX_BLOCK_ZEICHEN, _lokal, _textbloecke
 from doku.tests import EinsatzTestMixin
@@ -892,6 +897,73 @@ class VierteDurchsichtTests(Basis):
         # Neu anlegen wuerde den Datensatz mit den Voreinstellungen ersetzen
         self.assertEqual(admin.get('/admin/doku/einstellungen/add/').status_code, 403)
         self.assertEqual(admin.get('/admin/doku/einstellungen/1/change/').status_code, 200)
+
+
+class LogoTests(Basis):
+    ADRESSE = '/admin/doku/einstellungen/1/change/'
+
+    def setUp(self):
+        super().setUp()
+        self.admin = Client()
+        self.admin.force_login(get_user_model().objects.create_superuser("chef", password="geheim"))
+
+    @staticmethod
+    def bild(farbe="red", groesse=(1200, 800), format='PNG', **weitere):
+        puffer = io.BytesIO()
+        Image.new('RGB', groesse, farbe).save(puffer, format, **weitere)
+        return puffer.getvalue()
+
+    def speichern(self, inhalt=None, **weitere):
+        daten = {'Name': "Feuerwehr Test", 'Hydranten': "http://openfiremap.org/", 'Personen': "on", **weitere}
+        if inhalt is not None:
+            daten['LogoDatei'] = SimpleUploadedFile("wappen.png", inhalt)
+        return self.admin.post(self.ADRESSE, daten)
+
+    def adresse(self):
+        """Adresse des Logos auf der Anmeldeseite."""
+        seite = self.anonym.get(reverse('doku:login')).content.decode()
+        return re.search(r'class="logo-links" src="([^"]+)"', seite)[1]
+
+    def test_hochladen_ersetzen_und_entfernen(self):
+        self.assertEqual(self.adresse(), static('doku/logo.svg'))
+        self.assertEqual(self.speichern(self.bild(), LesenOhneAnmeldung="").status_code, 302)
+        erste = self.adresse()
+        # Auch ohne Anmeldung sichtbar, und verkleinert
+        antwort = self.anonym.get(erste)
+        self.assertEqual((antwort.status_code, antwort['Content-Type']), (200, 'image/png'))
+        self.assertIn("immutable", antwort['Cache-Control'])
+        self.assertEqual(Image.open(io.BytesIO(antwort.content)).size, (512, 341))
+        self.assertContains(self.admin.get(self.ADRESSE), erste)
+        # Andere Einstellungen aendern das Logo nicht
+        self.assertEqual(self.speichern(Name="Neuer Name").status_code, 302)
+        self.assertEqual((Einstellungen.load().Name, self.adresse()), ("Neuer Name", erste))
+        # Ersetzen ergibt eine neue Adresse, das alte Bild wird nicht aufgehoben
+        self.speichern(self.bild("blue", format='JPEG'))
+        self.assertNotEqual(self.adresse(), erste)
+        self.assertEqual(self.anonym.get(erste).status_code, 404)
+        self.assertEqual(Logo.objects.count(), 1)
+        self.speichern(**{'LogoDatei-clear': "on"})
+        self.assertEqual((self.adresse(), Logo.objects.count()), (static('doku/logo.svg'), 0))
+
+    def test_unbrauchbare_dateien(self):
+        self.speichern(self.bild())
+        vorher = self.adresse()
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        for inhalt in (b"kein Bild", svg, self.bild()[:200], self.bild(groesse=(6000, 5000)),
+                       self.bild(format='TIFF'), b"x" * (5 * 1024 * 1024 + 1)):
+            antwort = self.speichern(inhalt, Name="Anders")
+            self.assertEqual(antwort.status_code, 200)
+            self.assertTrue(antwort.context['adminform'].form.errors['LogoDatei'])
+        self.assertEqual((self.adresse(), Einstellungen.load().Name != "Anders"), (vorher, True))
+
+    def test_keine_metadaten(self):
+        exif = Image.Exif()
+        # Drehung und Beschreibung, wie bei einem Handyfoto
+        exif[0x0112], exif[0x010e] = 6, "Aufnahmeort"
+        self.speichern(self.bild(groesse=(300, 200), format='JPEG', exif=exif))
+        inhalt = self.anonym.get(self.adresse()).content
+        self.assertEqual(Image.open(io.BytesIO(inhalt)).size, (200, 300))
+        self.assertNotIn(b"Aufnahmeort", inhalt)
 
 
 class UmgebungTests(SimpleTestCase):

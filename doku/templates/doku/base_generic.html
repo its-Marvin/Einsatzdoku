@@ -37,7 +37,7 @@
 		</div>
 
 		<div class="header mittleresModul Titel">
-			<img class="logo-links" src="{% static 'doku/logo.png' %}" alt="">
+			<img class="logo-links" src="{% if einstellungen.Logo_id %}{% url 'doku:logo' einstellungen.Logo_id %}{% else %}{% static 'doku/logo.svg' %}{% endif %}" alt="">
 			<div class="Titeltext">
 				<h1 id="titel">{% if training %}Trainingsmodus{% else %}{{ einstellungen.Name|default:"Einsatzdokumentation" }}{% endif %}</h1>
 			</div>

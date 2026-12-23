@@ -275,8 +275,22 @@ class SingletonModel(models.Model):
         return obj
 
 
+class Logo(models.Model):
+    """Hochgeladenes Logo, immer als PNG (siehe forms.EinstellungenForm).
+
+    Liegt in der Datenbank, damit es in jeder Sicherung enthalten ist und der
+    Container kein weiteres Volume braucht. Eigene Tabelle, weil die
+    Einstellungen bei jeder Anfrage geladen werden.
+    """
+    # Pruefsumme des Inhalts: ein neues Bild bekommt dadurch eine neue Adresse
+    Kennung = models.CharField(max_length=32, primary_key=True)
+    Bild = models.BinaryField()
+
+
 class Einstellungen(SingletonModel):
     Name = models.CharField(max_length=50, null=False, default="Einsatzverwaltung")
+    # Leer: mitgeliefertes Logo (static/doku/logo.svg)
+    Logo = models.ForeignKey(Logo, on_delete=models.SET_NULL, null=True, blank=True, editable=False)
     Hydranten = models.CharField(max_length=1000, null=False, default="http://openfiremap.org/")
     Lagekarten = models.BooleanField(default=True)
     Personen = models.BooleanField(default=True)

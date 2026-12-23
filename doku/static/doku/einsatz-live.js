@@ -164,13 +164,14 @@ function renderFahrzeuge(state) {
  * hat. Beim erneuten Absenden derselben Eingabe gilt weiter der Stand des
  * ersten Versuchs, sonst wäre die fremde Korrektur unbemerkt überschrieben.
  */
-function angezeigteStaerken(art) {
+function angezeigteStaerken(form) {
     const state = getState();
     const stand = {};
     if (!state) {
-        return stand;
+        // Bei langsamer Verbindung: der Stand, mit dem die Seite geladen wurde
+        return JSON.parse(form.dataset.stand);
     }
-    if (art === 'neuer_Zug') {
+    if (form.name === 'neuer_Zug') {
         Object.entries(state.staerken).filter(([name]) => name !== 'Gesamt').forEach(([name, s]) => {
             stand[name] = [s.zugfuehrer, s.gruppenfuehrer, s.mannschaft, s.atemschutz].join('/');
         });
@@ -195,7 +196,7 @@ function initStaerken() {
         const eingabe = daten => JSON.stringify(['Name', 'Besatzung', 'Atemschutz'].map(name => daten.get(name).trim()));
 
         form.addEventListener('vorbereiten', ({detail: {daten}}) => {
-            const stand = angezeigteStaerken(form.name);
+            const stand = angezeigteStaerken(form);
             const version = getState() ? getState().version : 0;
             eigene.forEach((eintrag, name) => {
                 if (eintrag.version > version) {

@@ -93,7 +93,8 @@ main:focus { outline: none; }
 		justify-content: space-between;
 		text-align: center;
 	}
-	.Titel img { height: 60px; }
+	/* Breite Logos lassen dem Namen Platz */
+	.Titel img { height: 60px; max-width: 30%; object-fit: contain; }
 	.content { grid-template-rows: auto minmax(0, 1fr); }
 	.content > .Fehler { grid-row: 1; grid-column: 1 / -1; }
 	.Modul { grid-row: 2; overflow: auto; padding: 14px; }

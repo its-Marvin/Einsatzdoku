@@ -45,7 +45,7 @@
 	<details class="Abschnitt nur-mit-liste" open>
 		<summary><h2>Fahrzeuge und Stärken</h2></summary>
 		{% if bearbeitbar and alle_Fahrzeuge %}
-		<form name="neues_Fahrzeug" class="js-live-form" data-titel="Fahrzeug" data-ziel="Name" action="{% url 'doku:neuesFahrzeug' einsatz.Nummer %}" method="post" autocomplete="off"
+		<form name="neues_Fahrzeug" class="js-live-form" data-titel="Fahrzeug" data-ziel="Name" data-stand="{{ stand_fahrzeuge }}" action="{% url 'doku:neuesFahrzeug' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob das Fahrzeug gespeichert wurde. Bitte erneut absenden, es wird dadurch nicht doppelt gezählt.">
 			{% csrf_token %}
 			<select name="Name" aria-label="Fahrzeug" required>
@@ -72,7 +72,7 @@
 			{% endfor %}
 		</ul>
 		{% if bearbeitbar %}
-		<form name="neuer_Zug" class="js-live-form" data-titel="Zug / externes Fahrzeug" data-ziel="Name" action="{% url 'doku:neuerZug' einsatz.Nummer %}" method="post" autocomplete="off"
+		<form name="neuer_Zug" class="js-live-form" data-titel="Zug / externes Fahrzeug" data-ziel="Name" data-stand="{{ stand_zuege }}" action="{% url 'doku:neuerZug' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob der Zug gespeichert wurde. Bitte erneut absenden, er wird dadurch nicht doppelt gezählt.">
 			{% csrf_token %}
 			<input name="Name" aria-label="Zug oder externes Fahrzeug" placeholder="Zug / externes Fahrzeug" maxlength="50" required>

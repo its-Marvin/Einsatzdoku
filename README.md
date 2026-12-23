@@ -52,7 +52,8 @@ Benötigt wird Docker mit Compose ab Version 2.23.1 (`docker compose version`).
 3. Container mit `docker compose up -d` starten
 4. IP/Domain des Servers im Browser aufrufen und sofort den ersten Benutzer anlegen
     - Dieser Benutzer ist Administrator. Bis er angelegt ist, kann das jeder tun, der die Seite erreicht.
-5. Im Adminbereich (/admin) können nun Orte, Züge, Fahrzeuge und Benutzer gepflegt werden
+5. Im Adminbereich (/admin) können nun Orte, Züge, Fahrzeuge und Benutzer gepflegt werden, unter *Einstellungen* auch
+   der Name und das eigene Logo
 
 Meldungen der Anwendung (auch Fehler) stehen in `docker compose logs doku`.
 
@@ -94,7 +95,9 @@ Update von 1.1 oder 1.0:
       Außerdem beim Dienst `doku` unter `environment` die Zeile `DJANGO_BEHIND_PROXY: 'True'` ergänzen, sonst sperren
       zehn falsche Passwörter einen Benutzernamen auf allen Geräten.
 5. `docker compose up -d --remove-orphans`
-6. **Auf allen Geräten die Seite neu laden.** Offene Tabs arbeiten sonst mit den alten Skripten weiter.
+6. Das Wappen links neben dem Namen gehört nicht mehr zur Anwendung, dort erscheint jetzt eine Flamme. Das eigene
+   Logo im Adminbereich unter *Einstellungen* hochladen.
+7. **Auf allen Geräten die Seite neu laden.** Offene Tabs arbeiten sonst mit den alten Skripten weiter.
 
 Neue Passwörter müssen ab jetzt mindestens 8 Zeichen haben, bestehende bleiben gültig.
 

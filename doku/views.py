@@ -24,12 +24,12 @@ from django.utils import timezone
 from django.utils.http import content_disposition_header, url_has_allowed_host_and_scheme
 from django.views.csrf import csrf_failure
 from django.views.decorators.gzip import gzip_page
-from django.views.decorators.http import condition
+from django.views.decorators.http import condition, require_safe
 
 from .live import waechter
 from .models import (
     Aufgabe, Einheiten, Einsatz, EinsatzRevision, Einsatzstellen, Einsatzstellen_Notizen, Einstellungen, Fahrzeug,
-    Fahrzeuge, Meldung, Ort, Person, Profile, Stichwort, User, Zug, ZugExtra,
+    Fahrzeuge, Logo, Meldung, Ort, Person, Profile, Stichwort, User, Zug, ZugExtra,
 )
 from .pdf import build_einsatz_pdf
 from .zugriff import (
@@ -322,9 +322,23 @@ def _personen(request, einsatz_id):
     return Person.objects.filter(Einsatz=einsatz_id).order_by('Nachname', 'Vorname', 'pk')
 
 
+def _staerken_beim_laden(einsatz_id, fahrzeuge):
+    """Ausgangswerte fuer "Vorher", bis der Browser den ersten Stand geladen hat (einsatz-live.js)."""
+    je_fahrzeug = {}
+    for f in fahrzeuge:
+        je_fahrzeug.setdefault(f.Name.Funkname, []).append(f)
+    zuege = berechne_summe_personal(einsatz_id, fahrzeuge)
+    del zuege['Gesamt']
+    return {
+        'stand_fahrzeuge': json.dumps({name: _staerke_text(eintraege) for name, eintraege in je_fahrzeug.items()}),
+        'stand_zuege': json.dumps({name: "/".join(map(str, summe.values())) for name, summe in zuege.items()}),
+    }
+
+
 @lesezugriff
 def einsatz(request, einsatz_id):
     einsatz = _einsatz_lesen(einsatz_id)
+    fahrzeuge = list(_eingesetzte_fahrzeuge(einsatz_id))
     return render(request, 'doku/einsatz.html', {
         'training': einsatz.Training,
         'einsatz': einsatz,
@@ -332,7 +346,8 @@ def einsatz(request, einsatz_id):
         'auto_pdf_export': request.user.is_authenticated and request.GET.get('auto_pdf') == '1',
         'aktive_Einsaetze': _aktive_einsaetze(einsatz.Training),
         'alle_Meldungen': _meldungen(einsatz_id),
-        'eingesetzte_Fahrzeuge': _eingesetzte_fahrzeuge(einsatz_id),
+        'eingesetzte_Fahrzeuge': fahrzeuge,
+        **_staerken_beim_laden(einsatz_id, fahrzeuge),
         'alle_Fahrzeuge': Fahrzeuge.objects.select_related('Ort').order_by('Funkname'),
         'alle_Personen': _personen(request, einsatz_id),
         'alle_Aufgaben': _aufgaben(einsatz_id, request.user.is_authenticated),
@@ -553,6 +568,11 @@ def aufgabe_aendern(request, einsatz_id, aufgabe_id):
 STAERKEFELDER = ('Zugfuehrer', 'Gruppenfuehrer', 'Mannschaft', 'Atemschutz')
 
 
+def _staerke_text(eintraege):
+    """Staerke als "0/1/8/4"; mehrere Eintraege (Altbestand) werden addiert."""
+    return "/".join(str(sum(getattr(e, feld) for e in eintraege)) for feld in STAERKEFELDER)
+
+
 def _vorherige_staerken(request):
     """Staerken, die der Benutzer beim Absenden vor sich hatte: {Name: "0/1/8/4"}, None ohne Angabe."""
     if 'Vorher' not in request.POST:
@@ -581,7 +601,7 @@ def _staerke_setzen(request, einsatz, name, vorhandene, neu, staerke):
     if offen:
         # Erst hier: eine Wiederholung nach verlorener Antwort ist auch nach dem Ende kein Fehler
         _nicht_beendet(einsatz)
-        aktuell = "/".join(str(sum(getattr(e, feld) for e in vorhandene)) for feld in STAERKEFELDER)
+        aktuell = _staerke_text(vorhandene)
         vorher = _vorherige_staerken(request)
         if vorhandene and vorher is not None and aktuell not in (ziel, vorher.get(name)):
             besatzung, _, agt = aktuell.rpartition("/")
@@ -1088,6 +1108,16 @@ def csrf_fehler(request, reason=""):
     if wants_json(request):
         return json_fehler("Die Sitzung hat sich geändert. Bitte die Seite neu laden.", 403)
     return csrf_failure(request, reason=reason)
+
+
+@require_safe
+def logo(request, kennung):
+    """Hochgeladenes Logo. Oeffentlich, weil es auch auf der Anmeldeseite steht."""
+    bild = get_object_or_404(Logo, pk=kennung).Bild
+    antwort = HttpResponse(bytes(bild), content_type='image/png')
+    # Zu einer Kennung gehoert immer dasselbe Bild
+    antwort['Cache-Control'] = 'public, max-age=31536000, immutable'
+    return antwort
 
 
 def healthz(request):
