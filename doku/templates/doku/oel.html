@@ -27,7 +27,7 @@
 		</div>
 		{% if bearbeitbar %}
 		<div class="Formular">
-			<form name="neue_Einheit" class="js-live-form" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
+			<form name="neue_Einheit" class="js-live-form" data-titel="Einheit" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
 				{% csrf_token %}
 				<input id="EinheitName" data-erstes-feld name="Name" aria-label="Name der Einheit" placeholder="Name der Einheit" maxlength="50" required>
 				<input type="submit" value="Einheit anlegen">
@@ -65,7 +65,7 @@
 		<summary><h2>offene Einsätze</h2></summary>
 		{% if bearbeitbar %}
 		<div class="Formular">
-			<form name="neue_Einsatzstelle" class="js-live-form" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off"
+			<form name="neue_Einsatzstelle" class="js-live-form" data-titel="Einsatzstelle" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off"
 				  data-unklar="Es ist unklar, ob die Einsatzstelle gespeichert wurde. Bitte erneut absenden, sie wird dadurch nicht doppelt angelegt.">
 				{% csrf_token %}
 				<input type="hidden" name="neueEinsatzstelle" value="1">

@@ -116,8 +116,13 @@ function statusZeigen() {
 }
 
 /* Nach dem Einsatzende enthält die neue Fassung keine Eingabefelder mehr */
-function wuerdeEntwuerfeLoeschen(dokument) {
-    return document.forms.neue_Einheit && !dokument.querySelector('form[name=neue_Einheit]') && hatUngesendetes();
+function wuerdeEntwuerfeLoeschen() {
+    return Boolean(getState().einsatz.Ende) && document.forms.neue_Einheit && hatUngesendetes();
+}
+
+/* Sitzung abgelaufen: die neue Fassung hat keine Eingabefelder, bis zur Anmeldung warten */
+function ohneAnmeldung(dokument) {
+    return 'benutzer' in document.body.dataset && !('benutzer' in dokument.body.dataset);
 }
 
 async function abgleichen() {
@@ -128,15 +133,20 @@ async function abgleichen() {
     }
     laeuft = true;
     const version = state.version;
+    // Bei hängender Anfrage nicht bis zum Zeitlimit "Live" behaupten
+    const warnung = window.setTimeout(() => {
+        veraltet = true;
+        statusZeigen();
+    }, WIEDERHOLUNG);
     try {
-        if (!beschaeftigt()) {
+        if (!beschaeftigt() && status.zustand !== 'abgemeldet') {
             const {antwort, text} = await anfragen(window.location.pathname, {cache: 'no-store'});
             const dokument = new DOMParser().parseFromString(text, 'text/html');
             // Inzwischen kann jemand eine Auswahlliste geöffnet haben
-            if (antwort.ok && wuerdeEntwuerfeLoeschen(dokument)) {
+            if (antwort.ok && wuerdeEntwuerfeLoeschen()) {
                 // Es kommt nichts Neues mehr; formulare.js bietet das Neuladen an
                 beendet = true;
-            } else if (antwort.ok && bereiche(dokument).length && !beschaeftigt()) {
+            } else if (antwort.ok && bereiche(dokument).length && !ohneAnmeldung(dokument) && !beschaeftigt()) {
                 austauschen(dokument);
                 gezeigteVersion = version;
             }
@@ -144,6 +154,7 @@ async function abgleichen() {
     } catch (err) {
         console.warn('ÖEL-Ansicht konnte nicht aktualisiert werden', err);
     }
+    window.clearTimeout(warnung);
     laeuft = false;
     veraltet = getState().version !== gezeigteVersion;
     statusZeigen();
@@ -151,6 +162,13 @@ async function abgleichen() {
         uhr = window.setTimeout(abgleichen, WIEDERHOLUNG);
     }
 }
+
+/* Eine erneut geöffnete Auswahlliste bekommt wieder die volle Zeit */
+['pointerdown', 'keydown'].forEach(art => document.addEventListener(art, event => {
+    if (event.target.matches('[data-oel-bereich] select')) {
+        auswahlSeit = Date.now();
+    }
+}));
 
 initEingaben();
 subscribeStatus(neu => {

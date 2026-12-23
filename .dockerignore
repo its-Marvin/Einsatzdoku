@@ -17,3 +17,6 @@ compose.yml
 .gitignore
 *.md
 _check_live.py
+requirements-dev.txt
+**/tests.py
+**/test_*.py

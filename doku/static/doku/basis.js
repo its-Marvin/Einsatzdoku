@@ -72,12 +72,16 @@ document.addEventListener('change', event => {
         freitextAbgleichen(event.target);
     }
 });
+
+/* Nachdem Feldwerte per Skript oder durch Zurücksetzen geändert wurden */
+export function formularAnpassen(form) {
+    form.querySelectorAll('[data-ortauswahl]').forEach(freitextAbgleichen);
+    form.querySelectorAll('textarea').forEach(hoeheAnpassen);
+}
+
 document.addEventListener('reset', event => {
     // Die Feldwerte sind erst nach dem Ereignis zurückgesetzt
-    window.setTimeout(() => {
-        event.target.querySelectorAll('[data-ortauswahl]').forEach(freitextAbgleichen);
-        event.target.querySelectorAll('textarea').forEach(hoeheAnpassen);
-    }, 0);
+    window.setTimeout(() => formularAnpassen(event.target), 0);
 });
 
 // ---------------------------------------------------------------------------

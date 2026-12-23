@@ -101,7 +101,10 @@ if env.DB_TYPE == "POSTGRES":
                 # Unter ASGI hat jede Anfrage einen eigenen Thread. Ohne Pool
                 # oeffnen z.B. nach einem Neustart alle Browser gleichzeitig
                 # Verbindungen und ueberschreiten das Limit von PostgreSQL (100).
-                'pool': {'min_size': 2, 'max_size': 20, 'timeout': 15},
+                # reconnect_timeout: der Pool verdoppelt sonst nach jedem
+                # Fehlversuch seine Wartezeit und bliebe nach einem laengeren
+                # Ausfall noch lange ohne Verbindung.
+                'pool': {'min_size': 2, 'max_size': 20, 'timeout': 15, 'reconnect_timeout': 5},
             },
         }
     }

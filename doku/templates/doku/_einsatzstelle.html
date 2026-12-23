@@ -8,7 +8,7 @@
 			{% if stelle.Abgeschlossen %}<dt>Abgeschlossen:</dt><dd>{{ stelle.Abgeschlossen|date:"d.m.Y H:i" }} Uhr</dd>{% endif %}
 		</dl>
 		{% if bearbeitbar and bereich == "offen" %}
-		<form name="Einsatzuebernahme" class="js-live-form" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
+		<form name="Einsatzuebernahme" class="js-live-form" data-ziel="" action="{% url 'doku:oel' einsatz.Nummer %}" method="post" autocomplete="off">
 			{% csrf_token %}
 			<input type="hidden" name="Einsatzstelle" value="{{ stelle.pk }}">
 			<select name="Einheit" aria-label="Einheit" required>
@@ -21,7 +21,7 @@
 		</form>
 		{% endif %}
 		{% if bearbeitbar %}
-		<form name="neueNotiz" class="js-live-form" action="{% url 'doku:neueNotiz' einsatz.Nummer stelle.pk %}" method="post" autocomplete="off"
+		<form name="neueNotiz" class="js-live-form" data-titel="Notiz zu {{ stelle }}" action="{% url 'doku:neueNotiz' einsatz.Nummer stelle.pk %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob die Notiz gespeichert wurde. Bitte zuerst in der Liste nachsehen.">
 			{% csrf_token %}
 			<textarea name="Notiz" rows="1" aria-label="Neue Notiz" placeholder="neue Notiz hinzufügen" maxlength="{{ max_text }}" required></textarea>

@@ -18,7 +18,8 @@ const ABFRAGE_INTERVALL = 3000;
 const KONTROLL_INTERVALL = 20000;
 const MAX_WARTEZEIT = 30000;
 // Der Server sendet alle zehn Sekunden ein Lebenszeichen (SSE_PING_INTERVAL)
-const MAX_STILLE = 25000;
+const MAX_STILLE = 17000;
+const STILLE_PRUEFEN = 2000;
 
 const zuhoerer = new Set();
 const statusZuhoerer = new Set();
@@ -30,12 +31,15 @@ let quelleOffen = false;
 let lebenszeichen = 0;
 let gemeldeterBenutzer = null;
 let abfrageUhr = null;
+let stilleUhr = null;
 let verbindungsUhr = null;
 let wartezeit = 1000;
 let laufend = null;
 let nochmal = false;
 let stand = null;
 let zustand = 'verbinde';
+// Zählt, wie oft die Seite in den Hintergrund ging
+let pausen = 0;
 
 export function getEinsatzId() {
     return document.body.dataset.einsatzId || null;
@@ -66,7 +70,9 @@ export function subscribeStatus(funktion) {
 }
 
 function statusSetzen(neu) {
-    zustand = neu;
+    // Im Hintergrund ruht der Abgleich. Beim Zurückkehren gilt der Stand erst
+    // nach der ersten Antwort wieder als aktuell, vielleicht im Funkloch
+    zustand = document.hidden && (neu === 'live' || neu === 'abfrage') ? 'verbinde' : neu;
     statusZuhoerer.forEach(funktion => aufrufen(funktion, {zustand, stand}));
 }
 
@@ -79,6 +85,7 @@ function abgemeldet(login) {
 }
 
 async function einmalLaden() {
+    const beginn = pausen;
     const ergebnis = await ladeJson('/' + getEinsatzId() + '/state', etag);
     if (ergebnis.status === 'abgemeldet') {
         abgemeldet(ergebnis.login);
@@ -110,11 +117,19 @@ async function einmalLaden() {
             zuhoerer.forEach(funktion => aufrufen(funktion, state));
         }
     }
+    if (state && state.benutzer && String(state.benutzer.pk) === document.body.dataset.benutzer) {
+        // Wieder (oder noch) der Benutzer, für den die Seite geladen wurde
+        gemeldeterBenutzer = null;
+        schliesse('benutzer');
+    }
     if (zustand === 'abgemeldet') {
         schliesse('anmeldung');
+        // Beim Ablauf der Anmeldung wurde der Stream geschlossen
+        verbindenPlanen();
     }
     stand = new Date();
-    statusSetzen(quelleOffen ? 'live' : 'abfrage');
+    // Vor einer Pause angefragt: sagt nichts über die Zeit seitdem
+    statusSetzen(beginn !== pausen ? 'verbinde' : quelleOffen ? 'live' : 'abfrage');
 }
 
 /*
@@ -144,19 +159,23 @@ export function refresh() {
 function abfrageTakten() {
     window.clearTimeout(abfrageUhr);
     if (!document.hidden) {
-        abfrageUhr = window.setTimeout(() => {
-            if (quelleOffen && Date.now() - lebenszeichen > MAX_STILLE) {
-                // Verbindung steht, liefert aber nichts mehr
-                streamSchliessen();
-                verbindenPlanen();
-            }
-            refresh().finally(abfrageTakten);
-        },
+        abfrageUhr = window.setTimeout(() => refresh().finally(abfrageTakten),
             quelleOffen ? KONTROLL_INTERVALL : ABFRAGE_INTERVALL);
     }
 }
 
+/* Verbindung steht, liefert aber nichts mehr: bis zum Beweis des Gegenteils ein Funkloch */
+function stillePruefen() {
+    if (Date.now() - lebenszeichen > MAX_STILLE) {
+        streamSchliessen();
+        statusSetzen('unterbrochen');
+        verbindenPlanen();
+        refresh();
+    }
+}
+
 function streamSchliessen() {
+    window.clearInterval(stilleUhr);
     if (quelle) {
         quelle.close();
         quelle = null;
@@ -197,6 +216,8 @@ function verbinden() {
     neu.onopen = () => {
         quelleOffen = true;
         lebt();
+        window.clearInterval(stilleUhr);
+        stilleUhr = window.setInterval(stillePruefen, STILLE_PRUEFEN);
         wartezeit = 1000;
         abfrageTakten();
         // Zwischen letztem Stand und Verbindungsaufbau kann etwas passiert sein
@@ -230,10 +251,12 @@ function fortsetzen() {
 }
 
 function pausieren() {
+    pausen += 1;
     streamSchliessen();
     window.clearTimeout(abfrageUhr);
     window.clearTimeout(verbindungsUhr);
     verbindungsUhr = null;
+    statusSetzen(zustand);
 }
 
 /* Schaltet die Warnung ab, dass die Live-Ansicht nicht läuft (_status.html) */

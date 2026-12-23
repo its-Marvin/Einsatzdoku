@@ -135,7 +135,9 @@ async function uebertragen(url, felder) {
     if (antwort.ok && daten && daten.ok) {
         return {status: 'ok', daten};
     }
-    if (antwort.status >= 500 || antwort.ok) {
+    // 400 ohne JSON: die Sitzung endete während der Anfrage, z.B. durch Abmelden
+    // in einem anderen Tab. Der Eintrag kann trotzdem schon gespeichert sein
+    if (antwort.status >= 500 || antwort.ok || (antwort.status === 400 && !daten)) {
         return {status: 'unklar'};
     }
     return {status: 'abgelehnt', daten: daten || {}, text: (daten && daten.error) || 'Die Eingabe konnte nicht gespeichert werden.'};

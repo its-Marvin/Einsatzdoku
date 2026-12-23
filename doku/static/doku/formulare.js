@@ -6,6 +6,7 @@
 import {senden, alleGesendet, wirdGesendet} from './api.js';
 import {toast, schliesse, anmeldeHinweis, benutzerHinweis} from './toast.js';
 import {refresh, getState, subscribe} from './state-store.js';
+import {formularAnpassen} from './basis.js';
 
 // ---------------------------------------------------------------------------
 // Eindeutiger Schlüssel je Eintrag: verhindert Dubletten, wenn nach einer
@@ -20,15 +21,38 @@ function neueUuid() {
     return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }
 
-function schluesselLeeren(form) {
-    if (form && form.elements.Schluessel) {
-        form.elements.Schluessel.value = '';
+// Je Formular: abgeschickter Inhalt -> Schlüssel, solange kein Erfolg bestätigt
+// ist. Derselbe Inhalt bekommt wieder denselben Schlüssel, auch wenn
+// dazwischen jemand etwas getippt und zurückgenommen hat
+const versuche = new WeakMap();
+
+function schluesselSetzen(form, inhalt) {
+    if (!versuche.has(form)) {
+        versuche.set(form, new Map());
     }
+    const bekannt = versuche.get(form);
+    if (!bekannt.has(inhalt)) {
+        bekannt.set(inhalt, neueUuid());
+    }
+    form.elements.Schluessel.value = bekannt.get(inhalt);
 }
 
-// Nur ein unberührt gebliebenes Formular ist eine Wiederholung. Wer etwas
-// eintippt, meint einen neuen Eintrag, auch wenn am Ende derselbe Text dasteht
-document.addEventListener('input', event => schluesselLeeren(event.target.form));
+document.addEventListener('input', event => {
+    const feld = event.target;
+    // Geleert oder komplett überschrieben: das wird ein neuer Eintrag, auch
+    // wenn am Ende derselbe Text dasteht
+    if (feld.form && feld.matches('[data-erstes-feld]') && feld.value.trim().length < 2) {
+        versuche.delete(feld.form);
+    }
+    // Während des Sendens bewusst gewählt oder neu getippt: gilt schon dem
+    // nächsten Eintrag, auch wenn derselbe Wert dasteht
+    if (feld.form && feld.form.dataset.sendet && (!feld.matches(TEXTFELDER) || feld.value.trim().length < 2)) {
+        feld.dataset.beruehrt = '1';
+    }
+    endeHinweisPruefen();
+});
+// Die Feldwerte sind erst nach dem Ereignis zurückgesetzt
+document.addEventListener('reset', () => window.setTimeout(endeHinweisPruefen, 0));
 
 // ---------------------------------------------------------------------------
 // Nicht gespeicherte Eingaben
@@ -45,8 +69,18 @@ function ungesendeteFelder() {
     return felder;
 }
 
+/* Alles, was beim Verlassen der Seite verloren wäre: Felder und ausgelagerte Einträge */
+function offeneEingaben() {
+    return ungesendeteFelder().map(feld => ({
+        quelle: feld,
+        wert: feld.value,
+        name: feld.getAttribute('aria-label')
+            || (feld.labels[0] ? feld.labels[0].textContent.replace(':', '') : feld.name)
+    })).concat(Array.from(ausgelagert, eintrag => ({quelle: eintrag, wert: eintrag.text, name: eintrag.titel})));
+}
+
 export function hatUngesendetes() {
-    return wirdGesendet() || ungesendeteFelder().length > 0;
+    return wirdGesendet() || offeneEingaben().length > 0;
 }
 
 window.addEventListener('beforeunload', event => {
@@ -64,18 +98,36 @@ function weiterZu(adresse) {
 // ---------------------------------------------------------------------------
 // Rückmeldungen
 // ---------------------------------------------------------------------------
-/* Zeigt an, warum nicht gespeichert wurde */
-export function fehlerMelden(ergebnis, kennung, unklar) {
+function fehlertext(ergebnis, unklar) {
+    if (ergebnis.status === 'abgelehnt') {
+        return ergebnis.text;
+    }
+    if (ergebnis.status === 'abgemeldet') {
+        return 'Die Anmeldung ist abgelaufen.';
+    }
+    if (ergebnis.status === 'benutzerwechsel') {
+        return 'In diesem Browser ist jetzt ' + ergebnis.benutzer.name + ' angemeldet.';
+    }
+    return 'Keine Antwort vom Server. ' + (unklar
+        || 'Es ist unklar, ob die Eingabe gespeichert wurde. Erneutes Absenden ist unschädlich.');
+}
+
+/* Anmeldung abgelaufen oder jemand anderes angemeldet: eigene Einblendung mit dem Weg zurück */
+function kontoHinweis(ergebnis) {
     if (ergebnis.status === 'abgemeldet') {
         anmeldeHinweis(ergebnis.login);
     } else if (ergebnis.status === 'benutzerwechsel') {
         benutzerHinweis(ergebnis.benutzer);
-    } else if (ergebnis.status === 'abgelehnt') {
-        toast(ergebnis.text, {art: 'fehler', schluessel: kennung});
     } else {
-        toast('Keine Antwort vom Server. ' + (unklar
-            || 'Es ist unklar, ob die Eingabe gespeichert wurde. Erneutes Absenden ist unschädlich.'),
-        {art: 'fehler', schluessel: kennung});
+        return false;
+    }
+    return true;
+}
+
+/* Zeigt an, warum nicht gespeichert wurde */
+export function fehlerMelden(ergebnis, kennung, unklar) {
+    if (!kontoHinweis(ergebnis)) {
+        toast(fehlertext(ergebnis, unklar), {art: 'fehler', schluessel: kennung});
     }
 }
 
@@ -88,10 +140,37 @@ export function erfolgMelden(kennung) {
 // ---------------------------------------------------------------------------
 // Formulare
 // ---------------------------------------------------------------------------
-/* Eingaben eines Formulars als Vergleichstext, ohne technische Felder */
+const TECHNISCHE_FELDER = ['Schluessel', 'csrfmiddlewaretoken', 'Vorher', 'VorherRolle'];
+
+function einheitlich(wert) {
+    return (wert || '').replace(/\r\n/g, '\n').trim();
+}
+
+/*
+ * Eingaben eines Formulars als Vergleichstext, ohne technische Felder.
+ * Leerzeichen am Rand entfernt auch der Server, und eine nicht getroffene
+ * Auswahl ist dasselbe wie "Kein Zug".
+ */
 function inhaltVon(form) {
     return JSON.stringify(Array.from(new FormData(form))
-        .filter(([name]) => name !== 'Schluessel' && name !== 'csrfmiddlewaretoken'));
+        .map(([name, wert]) => [name, einheitlich(wert)])
+        .filter(([name, wert]) => wert && !TECHNISCHE_FELDER.includes(name)));
+}
+
+function eingabefelder(form) {
+    return Array.from(form.elements).filter(feld => feld.name && feld.type !== 'hidden' && feld.type !== 'submit');
+}
+
+/* Der Eintrag in Worten, z.B. "Zug 1: Person vermisst, Wichtig" */
+function beschreibung(form) {
+    return eingabefelder(form).filter(feld => feld.type === 'checkbox' ? feld.checked : feld.value.trim())
+        .map(feld => {
+            if (feld.type === 'checkbox') {
+                return feld.labels[0].textContent.trim();
+            }
+            const text = feld.matches('select') ? feld.selectedOptions[0].textContent.trim() : feld.value.trim();
+            return feld.dataset.zusatz ? text + ' ' + feld.dataset.zusatz : text;
+        }).join(', ');
 }
 
 /* In der ÖEL gibt es dasselbe Formular je Einsatzstelle */
@@ -104,39 +183,194 @@ function sperren(form, gesperrt) {
     form.querySelectorAll('input[type=submit]').forEach(knopf => { knopf.disabled = gesperrt; });
 }
 
-function aufraeumen(form, daten, gesendet) {
-    schluesselLeeren(form);
-    // Bei langsamer Verbindung tippt man oft schon den nächsten Eintrag
-    if (inhaltVon(form) === gesendet) {
-        form.reset();
-        return;
+/* Daten zum Absenden; "vorbereiten" ergänzt, wovon der Benutzer ausgegangen ist (einsatz-live.js) */
+function datenVon(form, inhalt) {
+    if (form.elements.Schluessel) {
+        schluesselSetzen(form, inhalt);
     }
-    // Ein Haken wie "Wichtig" galt dem gesendeten Eintrag, nicht dem nächsten
-    form.querySelectorAll('input[type=checkbox]').forEach(haken => {
-        if (daten.has(haken.name)) {
-            haken.checked = haken.defaultChecked;
+    const daten = new FormData(form);
+    form.dispatchEvent(new CustomEvent('vorbereiten', {detail: {daten}}));
+    return daten;
+}
+
+/* Steht im Formular schon etwas anderes als das Gesendete? */
+function neuBegonnen(form, gesendet) {
+    return inhaltVon(form) !== gesendet
+        || eingabefelder(form).some(feld => feld.matches(TEXTFELDER) && 'beruehrt' in feld.dataset);
+}
+
+/*
+ * data-ziel nennt die Felder, die den Eintrag bezeichnen, z.B. das Fahrzeug.
+ * Sind sie gleich, ist die neuere Eingabe eine Korrektur der gesendeten und
+ * ersetzt sie. Ohne data-ziel ist jede Eingabe ein eigener Eintrag.
+ */
+function gleichesZiel(form, daten) {
+    return 'ziel' in form.dataset && form.dataset.ziel.split(' ').filter(Boolean)
+        .every(name => einheitlich(form.elements[name].value) === einheitlich(daten.get(name)));
+}
+
+/*
+ * Nimmt den gesendeten Eintrag aus dem Formular. Bei langsamer Verbindung
+ * steht dort oft schon ein Teil des nächsten: zurückgesetzt wird nur, was noch
+ * den gesendeten Wert hat und seitdem nicht angefasst wurde.
+ */
+function aufraeumen(form, daten, gesendet) {
+    if (inhaltVon(form) === gesendet && !form.querySelector('[data-beruehrt]')) {
+        form.reset();
+        return true;
+    }
+    eingabefelder(form).forEach(feld => {
+        const unveraendert = feld.type === 'checkbox' ? feld.checked === daten.has(feld.name)
+            : einheitlich(feld.value) === einheitlich(daten.get(feld.name));
+        if (!unveraendert || 'beruehrt' in feld.dataset) {
+            return;
+        }
+        if (feld.type === 'checkbox') {
+            feld.checked = feld.defaultChecked;
+        } else if (feld.matches('select')) {
+            feld.selectedIndex = Math.max(0, Array.from(feld.options).findIndex(option => option.defaultSelected));
+        } else {
+            feld.value = feld.defaultValue;
         }
     });
+    formularAnpassen(form);
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Ausgelagerte Einträge: ihr Formular enthält schon den nächsten. Sie stehen
+// mit vollem Text in einer eigenen Einblendung, bis der Server sie bestätigt
+// oder der Benutzer sie verwirft
+// ---------------------------------------------------------------------------
+const ausgelagert = new Set();
+let zaehler = 0;
+
+class Ausgelagert {
+    constructor(form, daten, text) {
+        this.form = form;
+        this.adresse = form.action;
+        this.daten = daten;
+        this.text = text;
+        this.titel = form.dataset.titel || 'Eingabe';
+        this.unklar = form.dataset.unklar;
+        this.kennung = 'ausgelagert-' + (zaehler += 1);
+        ausgelagert.add(this);
+        this.melden('Wird gesendet, sobald die vorige Eingabe beantwortet ist.');
+    }
+
+    melden(hinweis, optionen = {}) {
+        toast(hinweis + '\n' + this.titel + ': „' + this.text + '“',
+            {schluessel: this.kennung, dauerhaft: true, ...optionen});
+    }
+
+    entfernen() {
+        ausgelagert.delete(this);
+        schliesse(this.kennung);
+        endeHinweisPruefen();
+    }
+
+    fehlgeschlagen(ergebnis) {
+        if (ergebnis.status === 'abgelehnt') {
+            if (ergebnis.daten.schluesselVergeben) {
+                this.daten.set('Schluessel', neueUuid());
+            }
+            // Der Konflikt wird angezeigt, erneutes Senden ist dann Absicht
+            Object.entries(ergebnis.daten.vorher || {}).forEach(([name, wert]) => this.daten.set(name, wert));
+        }
+        this.melden((ergebnis.status === 'unklar' ? '' : 'Nicht gespeichert: ') + fehlertext(ergebnis, this.unklar), {art: 'fehler', aktionen: [
+            {text: 'Erneut senden', klick: () => this.senden()},
+            {text: 'Verwerfen', klick: knopf => {
+                if ('sicher' in knopf.dataset) {
+                    this.entfernen();
+                } else {
+                    knopf.dataset.sicher = '';
+                    knopf.textContent = 'Wirklich verwerfen?';
+                }
+            }}
+        ]});
+        kontoHinweis(ergebnis);
+    }
+
+    async senden() {
+        this.melden('Wird gesendet …');
+        const ergebnis = await senden(this.adresse, this.daten);
+        this.form.dispatchEvent(new CustomEvent('beantwortet', {detail: {daten: this.daten, ergebnis}}));
+        if (ergebnis.status === 'ok') {
+            this.entfernen();
+            schliesse('anmeldung');
+        } else {
+            this.fehlgeschlagen(ergebnis);
+        }
+        refresh();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Absenden. Je Formular läuft nur eine Anfrage, weitere Einträge warten: sonst
+// könnte eine spätere Meldung vor der früheren im Verlauf stehen
+// ---------------------------------------------------------------------------
+const schlangen = new Map();
+const unterwegs = new WeakMap();
+
+function naechster(kennung) {
+    const eintrag = schlangen.get(kennung).shift();
+    if (eintrag) {
+        eintrag.senden().finally(() => naechster(kennung));
+    } else {
+        schlangen.delete(kennung);
+    }
+}
+
+/* Abgeschickt, während noch eine Anfrage desselben Formulars läuft */
+function vormerken(form, kennung) {
+    const laufend = unterwegs.get(form);
+    if (laufend && !neuBegonnen(form, laufend.inhalt)) {
+        // Doppelklick
+        return;
+    }
+    if (laufend && gleichesZiel(form, laufend.daten)) {
+        form.dataset.nochmal = '1';
+        return;
+    }
+    const inhalt = inhaltVon(form);
+    const eintrag = new Ausgelagert(form, datenVon(form, inhalt), beschreibung(form));
+    // Der Schlüssel gehört jetzt dem ausgelagerten Eintrag
+    if (versuche.has(form)) {
+        versuche.get(form).delete(inhalt);
+    }
+    schlangen.get(kennung).push(eintrag);
+    form.reset();
+    form.querySelectorAll('[data-beruehrt]').forEach(feld => { delete feld.dataset.beruehrt; });
+    const erstesFeld = form.querySelector('[data-erstes-feld]');
+    if (erstesFeld && form.contains(document.activeElement)) {
+        erstesFeld.focus();
+    }
 }
 
 async function formularAbsenden(form) {
-    if (form.dataset.sendet) {
+    const kennung = kennungVon(form);
+    if (schlangen.has(kennung)) {
+        vormerken(form, kennung);
         return;
     }
-    const kennung = kennungVon(form);
     const hatteFokus = form.contains(document.activeElement);
-    if (form.elements.Schluessel && !form.elements.Schluessel.value) {
-        form.elements.Schluessel.value = neueUuid();
-    }
-    const daten = new FormData(form);
-    const gesendet = inhaltVon(form);
+    const inhalt = inhaltVon(form);
+    const text = beschreibung(form);
+    const daten = datenVon(form, inhalt);
+    form.querySelectorAll('[data-beruehrt]').forEach(feld => { delete feld.dataset.beruehrt; });
     form.dataset.sendet = '1';
-    sperren(form, true);
+    unterwegs.set(form, {inhalt, daten});
+    schlangen.set(kennung, []);
 
     const ergebnis = await senden(form.action, daten);
 
     delete form.dataset.sendet;
-    sperren(form, false);
+    unterwegs.delete(form);
+    const nochmal = 'nochmal' in form.dataset;
+    delete form.dataset.nochmal;
+    // Für Formulare mit eigenem Verhalten, z.B. beim Ändern einer Person. Vor
+    // dem Aufräumen, weil sich dabei die Ausgangswerte der Felder ändern
+    form.dispatchEvent(new CustomEvent('beantwortet', {detail: {daten, ergebnis}}));
 
     if (ergebnis.status === 'ok') {
         erfolgMelden(kennung);
@@ -144,49 +378,81 @@ async function formularAbsenden(form) {
             weiterZu(ergebnis.daten.redirect);
             return;
         }
-        aufraeumen(form, daten, gesendet);
-        // Bereit für den nächsten Eintrag - außer jemand tippt inzwischen woanders
+        versuche.delete(form);
+        // Bereit für den nächsten Eintrag - außer jemand hat schon damit
+        // begonnen oder tippt inzwischen woanders
         const erstesFeld = form.querySelector('[data-erstes-feld]');
-        const aktiv = document.activeElement;
-        if (erstesFeld && hatteFokus && (aktiv === document.body || form.contains(aktiv))) {
+        if (!nochmal && aufraeumen(form, daten, inhalt) && erstesFeld && hatteFokus
+                && (document.activeElement === document.body || form.contains(document.activeElement))) {
             erstesFeld.focus();
         }
+    } else if (neuBegonnen(form, inhalt) && !gleichesZiel(form, daten)) {
+        // Der gesendete Text steht nicht mehr im Formular und wäre sonst verloren
+        const eintrag = new Ausgelagert(form, daten, text);
+        if (versuche.has(form)) {
+            versuche.get(form).delete(inhalt);
+        }
+        aufraeumen(form, daten, inhalt);
+        eintrag.fehlgeschlagen(ergebnis);
     } else {
-        if (ergebnis.status === 'abgelehnt') {
-            schluesselLeeren(form);
+        if (ergebnis.status === 'abgelehnt' && ergebnis.daten.schluesselVergeben) {
+            versuche.delete(form);
         }
         fehlerMelden(ergebnis, kennung, form.dataset.unklar);
     }
+    naechster(kennung);
+    if (nochmal && ergebnis.status === 'ok') {
+        form.requestSubmit();
+    }
+    endeHinweisPruefen();
     await refresh();
     if (form.name === 'einsatzende' && getState()) {
         einsatzendePruefen(getState());
     }
 }
 
-/* Nach dem Einsatzende geht nichts mehr: vorher alles andere abschließen */
-async function einsatzBeenden(form, trotzdem = false) {
+/* Die Rückfrage vor dem Einsatzende ist überholt, sobald alles gesendet ist */
+export function endeHinweisPruefen() {
+    const form = document.forms.einsatzende;
+    if (form && 'rueckfrage' in form.dataset && !offeneEingaben().length) {
+        delete form.dataset.rueckfrage;
+        schliesse(kennungVon(form));
+    }
+}
+
+/*
+ * Nach dem Einsatzende geht nichts mehr: vorher alles andere abschließen.
+ * "verzichtbar": Felder oder Einträge mit ihrem Text, zu denen der Benutzer "Trotzdem" gesagt hat.
+ */
+async function einsatzBeenden(form, verzichtbar = new Map()) {
     if (form.dataset.wartet || form.dataset.sendet) {
         return;
     }
     const kennung = kennungVon(form);
     schliesse(kennung);
+    delete form.dataset.rueckfrage;
     form.dataset.wartet = '1';
     sperren(form, true);
     await alleGesendet();
     delete form.dataset.wartet;
     sperren(form, false);
 
-    const offen = trotzdem ? [] : ungesendeteFelder();
-    if (offen.length) {
-        const namen = offen.map(feld => '„' + (feld.getAttribute('aria-label')
-            || (feld.labels[0] ? feld.labels[0].textContent.replace(':', '') : feld.name)) + '“');
+    const offen = offeneEingaben();
+    if (offen.some(({quelle, wert}) => verzichtbar.get(quelle) !== wert)) {
+        const gezeigt = new Map(offen.map(({quelle, wert}) => [quelle, wert]));
+        const namen = offen.map(({name}) => '„' + name + '“');
         toast('Der Einsatz ist noch nicht beendet. Diese Eingaben sind nicht gespeichert und wären danach verloren: '
             + Array.from(new Set(namen)).join(', ') + '.', {
             art: 'fehler',
             schluessel: kennung,
-            aktion: {text: 'Trotzdem beenden', klick: () => einsatzBeenden(form, true)}
+            aktion: {text: 'Trotzdem beenden', klick: () => einsatzBeenden(form, gezeigt)}
         });
-        offen[0].focus();
+        form.dataset.rueckfrage = '';
+        // Wer inzwischen woanders weitertippt, behält den Cursor
+        const feld = ungesendeteFelder()[0];
+        if (feld && (document.activeElement === document.body || form.contains(document.activeElement))) {
+            feld.focus();
+        }
         return;
     }
     formularAbsenden(form);
@@ -273,6 +539,7 @@ function konfliktZeigen(feld, text, aktuell) {
             delete feld.dataset.offen;
             feldHinweis(feld, '');
             felderAbgleichen();
+            endeHinweisPruefen();
         }
     }]});
 }
@@ -303,6 +570,7 @@ async function feldSpeichern(feld) {
         schliesse('anmeldung');
         if (feld.value === wert) {
             delete feld.dataset.offen;
+            endeHinweisPruefen();
         }
     } else if (ergebnis.status === 'unklar') {
         unklar.set(feld, wert.trim());
@@ -320,7 +588,11 @@ async function feldSpeichern(feld) {
 
     const erneut = [{text: 'Erneut speichern', klick: () => feldSpeichern(feld)}];
     if (ergebnis.status === 'ok') {
-        feldHinweis(feld, 'Gespeichert');
+        // Kam die Antwort spät, kann ein anderes Gerät das Feld schon wieder
+        // geändert haben. Den Stand gibt es dann bereits, er kommt nicht noch einmal
+        felderAbgleichen();
+        feldHinweis(feld, feld.value.trim() === wert.trim() || feld.dataset.offen ? 'Gespeichert'
+            : 'Gespeichert, inzwischen auf einem anderen Gerät geändert');
         window.setTimeout(() => {
             if (!feld.hasAttribute('aria-invalid')) {
                 feldHinweis(feld, '');
@@ -383,6 +655,7 @@ function initFelder() {
             // Getippt und wieder zurückgenommen: es gibt nichts zu speichern
             if (feld.value === basis.get(feld) && !feld.dataset.sendet && !feld.hasAttribute('aria-invalid')) {
                 delete feld.dataset.offen;
+                endeHinweisPruefen();
             }
             felderAbgleichen();
         });
@@ -400,7 +673,7 @@ function initFelder() {
 // ---------------------------------------------------------------------------
 // Einsatzende
 // ---------------------------------------------------------------------------
-let warBeendet = false;
+let endeGemeldet = false;
 
 function einsatzendePruefen(state) {
     const eigenes = document.forms.einsatzende;
@@ -408,14 +681,19 @@ function einsatzendePruefen(state) {
         // Auf diesem Gerät ausgelöst, die Antwort entscheidet über das Weitere
         return;
     }
-    const beendet = Boolean(state.einsatz.Ende);
-    // Eingabeformulare gibt es nur, wenn der Einsatz beim Laden der Seite noch lief
-    const geradeBeendet = beendet && !warBeendet && document.querySelector('form.js-live-form') !== null;
-    warBeendet = beendet;
-    if (!geradeBeendet) {
+    // data-beendet: der Einsatz war schon beim Laden der Seite beendet. An den
+    // Formularen ist das nicht zu erkennen, ohne Anmeldung gibt es nie welche
+    if (!state.einsatz.Ende || 'beendet' in document.body.dataset || endeGemeldet) {
         return;
     }
-    if (!hatUngesendetes()) {
+    endeGemeldet = true;
+    if (eigenes) {
+        // Rückfrage oder "unklar, ob der Einsatz beendet wurde" sind damit beantwortet
+        schliesse(kennungVon(eigenes));
+    }
+    // Eine offene Fehlermeldung nicht wegwischen, z.B. zu einem Haken, der
+    // nicht mehr gespeichert werden konnte
+    if (!hatUngesendetes() && !document.querySelector('#toasts .Toast-fehler')) {
         window.location.reload();
         return;
     }

@@ -68,24 +68,31 @@ DJANGO_CSRF_TRUSTED_ORIGINS=https://elw.example.de
 
  - Mit Let's Encrypt über den mitgelieferten Traefik: `ACME_EMAIL` in der `.env` setzen und in der
    `compose.yml` die auskommentierten HTTPS-Zeilen aktivieren. Die Domain muss aus dem Internet erreichbar sein.
+    - Ganz unten bei `configs` die Zeilen `rule` und `entryPoints` durch die auskommentierten **ersetzen**, nicht nur
+      ergänzen. Stehen beide da, antwortet der Server überall mit Fehler 404.
+    - Änderungen unter `configs` wirken erst nach `docker compose up -d --force-recreate reverse-proxy`
  - Mit eigenem Proxy davor: dieser muss den ursprünglichen Hostnamen weiterreichen.
  - `DJANGO_BEHIND_TLS_PROXY` nur aktivieren, wenn alle Geräte HTTPS nutzen. Über HTTP ist dann keine Anmeldung mehr möglich.
 
 
-Update von 1.1:
+Update von 1.1 oder 1.0:
 -
 1. **Backup erstellen** (siehe unten) und die alte `compose.yml` aufheben
 2. Version der Datenbank prüfen: `docker compose exec db postgres --version`
-    - Steht dort **nicht 18**, zuerst den Abschnitt "Andere PostgreSQL-Version" unten lesen. Die Daten liegen dann
-      an einer anderen Stelle und wären nach dem Update scheinbar verschwunden.
+    - Steht dort **nicht 18**, statt der folgenden Schritte 4 und 5 dem Abschnitt "Andere PostgreSQL-Version" unten
+      folgen. Die Datenbank wäre nach dem Update sonst scheinbar leer oder würde nicht starten.
 3. `.env` anlegen (Vorlage: `.env.example`) und die Werte aus der alten `compose.yml` übernehmen
     - `DB_PASSWORD`: **das bisherige Passwort unverändert übernehmen.** Ein neuer Wert ändert nicht das Passwort
       der bestehenden Datenbank, die Anwendung könnte sich dann nicht mehr verbinden.
       Enthält es `$` oder `#`, in einfache Anführungszeichen setzen: `DB_PASSWORD='ge$heim'`
+      Steht in der alten `compose.yml` ein doppeltes `$$`, ist damit ein einzelnes `$` gemeint: aus `ge$$heim` dort
+      wird `'ge$heim'` in der `.env`.
     - `DJANGO_SECRET`: stand dort noch `CHANGEME`, jetzt einen neuen Wert erzeugen. Alle müssen sich danach neu anmelden.
 4. Neue `compose.yml` übernehmen, im selben Verzeichnis wie bisher (sonst wird eine neue, leere Datenbank angelegt)
     - Der Dienst `static` entfällt, CSS und JavaScript liefert jetzt die Anwendung aus.
-      Wer die alte `compose.yml` behält, muss den Dienst `static` dort entfernen, sonst fehlen Design und Live-Ansicht.
+    - Wer die alte `compose.yml` behält, muss den Dienst `static` dort entfernen, sonst fehlen Design und Live-Ansicht.
+      Außerdem beim Dienst `doku` unter `environment` die Zeile `DJANGO_BEHIND_PROXY: 'True'` ergänzen, sonst sperren
+      zehn falsche Passwörter einen Benutzernamen auf allen Geräten.
 5. `docker compose up -d --remove-orphans`
 6. **Auf allen Geräten die Seite neu laden.** Offene Tabs arbeiten sonst mit den alten Skripten weiter.
 
@@ -94,37 +101,76 @@ Neue Passwörter müssen ab jetzt mindestens 8 Zeichen haben, bestehende bleiben
 
 Backup und Wiederherstellung:
 -
-Sichern:
+Sichern und prüfen, ob die Datei vollständig lesbar ist:
 
 ```
-docker compose exec -T db pg_dump -U doku -d doku -Fc > einsatzdoku_$(date +%F).dump
+DATEI=einsatzdoku_$(date +%F_%H%M%S).dump
+docker compose exec -T db pg_dump -U doku -d doku -Fc > $DATEI
+docker compose exec -T db pg_restore -f /dev/null < $DATEI && echo "Sicherung in Ordnung: $DATEI"
 ```
 
-Wiederherstellen (**ersetzt den aktuellen Datenbestand**, auch mit Sicherungen aus älteren Versionen der Anwendung):
+Nur wenn "Sicherung in Ordnung" erscheint, ist das Backup brauchbar.
+
+Wiederherstellen (**ersetzt den aktuellen Datenbestand**, auch mit Sicherungen aus älteren Versionen der Anwendung).
+Zuerst wird die Sicherung in eine neue Datenbank eingespielt, der laufende Betrieb bleibt dabei unberührt:
+
+```
+DATEI=einsatzdoku_JJJJ-MM-TT_HHMMSS.dump
+docker compose exec -T db dropdb -U doku --if-exists doku_neu
+docker compose exec -T db createdb -U doku doku_neu
+docker compose exec -T db pg_restore -U doku -d doku_neu --exit-on-error < $DATEI && echo "Einspielen in Ordnung"
+```
+
+**Nur wenn "Einspielen in Ordnung" erscheint**, die Datenbanken tauschen. Der bisherige Stand bleibt unter anderem
+Namen erhalten:
 
 ```
 docker compose stop doku
-docker compose exec -T db dropdb -U doku --force doku
-docker compose exec -T db createdb -U doku doku
-docker compose exec -T db pg_restore -U doku -d doku < einsatzdoku_JJJJ-MM-TT.dump
+docker compose exec -T db psql -U doku -d postgres -v ON_ERROR_STOP=1 --single-transaction \
+  -c "ALTER DATABASE doku RENAME TO doku_vorher_$(date +%Y%m%d_%H%M%S)" \
+  -c "ALTER DATABASE doku_neu RENAME TO doku"
 docker compose start doku
 ```
 
+Meldet der Tausch einen Fehler, wurde nichts geändert, auch wenn er versehentlich ein zweites Mal ausgeführt wird.
+Zurück zum bisherigen Stand geht es genauso: Anwendung anhalten, dieselben zwei Umbenennungen
+(`doku` in einen neuen Namen, `doku_vorher_…` in `doku`), Anwendung starten. Wie die vorhandenen Namen angezeigt
+werden, steht weiter unten.
+
 Beim Start wird eine ältere Sicherung automatisch auf den aktuellen Stand gebracht.
+Danach **auf allen Geräten die Seite neu laden**, offene Tabs zeigen sonst noch den Stand von vorher.
+
+Wenn alles stimmt, kann der bisherige Stand gelöscht werden. Namen anzeigen und löschen:
+
+```
+docker compose exec -T db psql -U doku -d postgres -c '\l doku*'
+docker compose exec -T db dropdb -U doku doku_vorher_JJJJMMTT_HHMMSS
+```
 
 Die Dateien enthalten personenbezogene Daten und sollten geschützt und nicht nur auf dem Server selbst liegen.
 
 
 Andere PostgreSQL-Version:
 -
-Unterstützt wird PostgreSQL 18. Ältere Versionen speichern ihre Daten außerhalb des Volumes `elwdb`, deshalb ziehen die
-Daten über eine Sicherung um:
+Unterstützt wird PostgreSQL 18. Mit den Daten einer anderen Version, älter oder neuer, startet es nicht, deshalb ziehen
+sie über eine Sicherung um. **Die Sicherung ist dabei die einzige verlässliche Kopie:** Je nach alter Version liegen
+die bisherigen Daten in einem Volume ohne Namen, das `docker volume prune` löscht.
 
-1. Mit der **alten** `compose.yml`: Backup erstellen (siehe oben) und prüfen, dass die Datei nicht leer ist
-2. `docker compose down` (**ohne** `-v`, dann bleiben die alten Daten zusätzlich erhalten)
-3. `.env` und neue `compose.yml` anlegen, dann nur die Datenbank starten: `docker compose up -d --wait db`
-4. Sicherung einspielen, siehe "Wiederherstellen"; `docker compose stop doku` und `start doku` entfallen
-5. `docker compose up -d --remove-orphans`
+1. Noch mit der alten `compose.yml` die Anwendung anhalten, sonst fehlen Eingaben, die nach der Sicherung gemacht
+   werden: `docker compose stop doku`
+2. Backup erstellen und prüfen (siehe oben), die Datei zusätzlich auf einen anderen Rechner kopieren
+3. `docker compose down` (**ohne** `-v`, das würde die Daten löschen)
+4. `.env` und neue `compose.yml` anlegen
+5. Die alten Daten im Volume `elwdb` in den Unterordner `alt` verschieben, sonst verweigert PostgreSQL 18 den Start.
+   Liegen dort keine, ändert der Befehl nichts:
+
+   ```
+   docker compose run --rm --no-deps --entrypoint sh db -c \
+     'cd /var/lib/postgresql && mkdir alt && find . -mindepth 1 -maxdepth 1 ! -name alt -exec mv -t alt {} +'
+   ```
+6. Nur die Datenbank starten: `docker compose up -d --wait db`
+7. Sicherung einspielen, siehe "Wiederherstellen"; `docker compose stop doku` und `start doku` entfallen
+8. `docker compose up -d --remove-orphans`
 
 
 Entwicklung:

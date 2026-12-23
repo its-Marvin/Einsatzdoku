@@ -1,6 +1,7 @@
 """Liest die Konfiguration aus Umgebungsvariablen (siehe .env.example)."""
 import os
 import sys
+from urllib.parse import urlsplit
 
 
 def invalid_configuration(key):
@@ -21,15 +22,24 @@ def _liste(key, default=""):
 
 
 def _origins(key):
-    """Origins mit Schema. Ein Tippfehler darf den Start nicht verhindern."""
+    """Origins mit Schema. Ein Tippfehler darf den Start nicht verhindern.
+
+    Der Browser sendet nur Schema und Host, kleingeschrieben und ohne den
+    Standardport. Alles andere wuerde jede Anmeldung verhindern.
+    """
     origins = []
     for eintrag in _liste(key):
-        if eintrag.startswith(("https://", "http://")):
-            origins.append(eintrag)
-        elif "://" not in eintrag:
-            print(f"WARNUNG: {key}: Bei '{eintrag}' fehlt das Schema, verwendet wird 'https://{eintrag}'. "
-                  "Bitte in der .env korrigieren.", file=sys.stderr)
-            origins.append("https://" + eintrag)
+        adresse = eintrag if "://" in eintrag else "https://" + eintrag
+        try:
+            teile = urlsplit(adresse.lower())
+        except ValueError:
+            teile = None
+        if teile and teile.scheme in ("https", "http") and teile.netloc:
+            standardport = ":443" if teile.scheme == "https" else ":80"
+            origins.append(f"{teile.scheme}://{teile.netloc.removesuffix(standardport)}")
+            if adresse != eintrag:
+                print(f"WARNUNG: {key}: Bei '{eintrag}' fehlt das Schema, verwendet wird '{origins[-1]}'. "
+                      "Bitte in der .env korrigieren.", file=sys.stderr)
         else:
             print(f"WARNUNG: {key}: '{eintrag}' ist ungueltig und wird ignoriert. "
                   "Erwartet wird z.B. https://elw.example.de", file=sys.stderr)

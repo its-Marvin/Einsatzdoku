@@ -4,7 +4,12 @@
  */
 const DAUER = 6000;
 
-export function toast(text, {art = 'info', aktion = null, schluessel = null} = {}) {
+/*
+ * "dauerhaft": bleibt stehen und lässt sich nicht wegklicken, nur über die
+ * eigenen Aktionen beenden.
+ */
+export function toast(text, {art = 'info', aktion = null, aktionen = aktion ? [aktion] : [], schluessel = null,
+    dauerhaft = false} = {}) {
     const bereich = document.getElementById('toasts');
     // Gleichartige Einblendung ersetzen, statt sie zu stapeln
     if (schluessel) {
@@ -18,11 +23,14 @@ export function toast(text, {art = 'info', aktion = null, schluessel = null} = {
     if (schluessel) {
         element.dataset.schluessel = schluessel;
     }
+    if (aktionen.length > 1) {
+        element.classList.add('Toast-mehrzeilig');
+    }
     const inhalt = document.createElement('span');
     inhalt.textContent = text;
     element.append(inhalt);
 
-    if (aktion) {
+    aktionen.forEach(aktion => {
         const knopf = document.createElement(aktion.href ? 'a' : 'button');
         if (aktion.href) {
             // Neuer Tab, damit nicht gespeicherte Eingaben erhalten bleiben
@@ -31,22 +39,26 @@ export function toast(text, {art = 'info', aktion = null, schluessel = null} = {
             knopf.rel = 'noopener';
         } else {
             knopf.type = 'button';
-            knopf.addEventListener('click', aktion.klick);
+            knopf.addEventListener('click', () => aktion.klick(knopf));
         }
         knopf.className = 'Toast-aktion';
         knopf.textContent = aktion.text;
         element.append(knopf);
+    });
+    if (!dauerhaft) {
+        const zu = document.createElement('button');
+        zu.type = 'button';
+        zu.className = 'Toast-zu';
+        zu.setAttribute('aria-label', 'Hinweis schließen');
+        zu.textContent = '×';
+        zu.addEventListener('click', () => element.remove());
+        element.append(zu);
     }
-    const zu = document.createElement('button');
-    zu.type = 'button';
-    zu.className = 'Toast-zu';
-    zu.setAttribute('aria-label', 'Hinweis schließen');
-    zu.textContent = '×';
-    zu.addEventListener('click', () => element.remove());
-    element.append(zu);
 
     bereich.append(element);
-    if (art !== 'fehler') {
+    // Bei vielen Einblendungen ist der Bereich begrenzt, die neueste zählt
+    bereich.scrollTop = bereich.scrollHeight;
+    if (art !== 'fehler' && !dauerhaft) {
         window.setTimeout(() => element.remove(), DAUER);
     }
 }

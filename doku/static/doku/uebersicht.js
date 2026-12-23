@@ -8,6 +8,8 @@ import {zeigeStatus} from './status.js';
 import {anmeldeHinweis, schliesse} from './toast.js';
 // Registriert das Absenden der Formulare per fetch
 import './formulare.js';
+// Fehlt diese Datei, soll die Startwarnung stehen bleiben (_status.html)
+import './basis.js';
 
 const INTERVALL = 5000;
 
@@ -26,6 +28,9 @@ let stand = null;
 let uhr = null;
 let laeuft = false;
 let abgemeldet = false;
+let zustand = 'verbinde';
+// Zählt, wie oft die Seite in den Hintergrund ging
+let pausen = 0;
 const jahre = new Map();
 
 function neu(tag, klasse, text) {
@@ -145,7 +150,14 @@ function jahreAbgleichen(aktuelle) {
 }
 
 // ---------------------------------------------------------------------------
+/* Im Hintergrund ruht die Abfrage: danach gilt der Stand erst nach der ersten Antwort als aktuell */
+function statusSetzen(neu) {
+    zustand = document.hidden && neu === 'live' ? 'verbinde' : neu;
+    zeigeStatus({zustand, stand});
+}
+
 async function laden() {
+    const beginn = pausen;
     const ergebnis = await ladeJson(wurzel.dataset.listeUrl, etag);
     if (ergebnis.status === 'neu') {
         etag = ergebnis.etag;
@@ -160,16 +172,17 @@ async function laden() {
             abgemeldet = false;
             schliesse('anmeldung');
         }
-        zeigeStatus({zustand: 'live', stand});
+        // Vor einer Pause angefragt: sagt nichts über die Zeit seitdem
+        statusSetzen(beginn === pausen ? 'live' : 'verbinde');
         offeneJahreLaden();
     } else if (ergebnis.status === 'abgemeldet') {
         if (!abgemeldet) {
             abgemeldet = true;
             anmeldeHinweis(ergebnis.login);
         }
-        zeigeStatus({zustand: 'abgemeldet', stand});
+        statusSetzen('abgemeldet');
     } else {
-        zeigeStatus({zustand: 'unterbrochen', stand});
+        statusSetzen('unterbrochen');
         if (!stand) {
             aktivLeer.textContent = 'Die Übersicht konnte nicht geladen werden, wird erneut versucht.';
         }
@@ -182,12 +195,19 @@ async function takten() {
         return;
     }
     laeuft = true;
+    const beginn = pausen;
     await laden();
     laeuft = false;
-    uhr = window.setTimeout(takten, INTERVALL);
+    uhr = window.setTimeout(takten, beginn === pausen ? INTERVALL : 0);
 }
 
-document.addEventListener('visibilitychange', takten);
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        pausen += 1;
+    }
+    statusSetzen(zustand);
+    takten();
+});
 window.addEventListener('online', takten);
 // Schaltet die Warnung ab, dass die Live-Ansicht nicht läuft (_status.html)
 document.documentElement.classList.add('live-bereit');

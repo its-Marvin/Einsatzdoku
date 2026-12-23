@@ -41,4 +41,16 @@ class ZugAdmin(admin.ModelAdmin):
     form = ZugForm
 
 
-admin.site.register(Einstellungen)
+@admin.register(Einstellungen)
+class EinstellungenAdmin(admin.ModelAdmin):
+    """Es gibt genau einen Datensatz.
+
+    Nach dem Loeschen oder erneuten Anlegen gaelten wieder die
+    Voreinstellungen, z.B. Lesen ohne Anmeldung.
+    """
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not Einstellungen.objects.exists()

@@ -10,7 +10,7 @@
 	<script type="module" src="{% static 'doku/basis.js' %}"></script>
 	{% block scripts %}{% endblock %}
 </head>
-<body{% if einsatz %} data-einsatz-id="{{ einsatz.Nummer }}"{% endif %}{% if autor %} data-benutzer="{{ autor.pk|stringformat:"d" }}"{% endif %}>
+<body{% if einsatz %} data-einsatz-id="{{ einsatz.Nummer }}"{% endif %}{% if einsatz.Ende %} data-beendet{% endif %}{% if autor %} data-benutzer="{{ autor.pk|stringformat:"d" }}"{% endif %}>
 	<a class="Sprunglink" href="#inhalt">Zum Inhalt springen</a>
 	<header class="topmenu{% if training %} Training{% endif %}">
 		<div class="header linkesModul">
@@ -51,7 +51,7 @@
 						aria-expanded="false" aria-controls="menue-benutzer"><b>Angemeldet:</b> <span id="autor-name">{{ autor_name }}</span> <span aria-hidden="true">▾</span></button>
 				<div class="dropdown-content" id="menue-benutzer">
 					{% if einsatz %}
-						<a href="{% url 'doku:einsatzPDFExport' einsatz.Nummer %}">PDF exportieren</a>
+						<a target="_blank" rel="noopener" href="{% url 'doku:einsatzPDFExport' einsatz.Nummer %}">PDF exportieren</a>
 					{% endif %}
 					<a href="{% if training %}{% url 'doku:index' %}{% else %}{% url 'doku:index_training' %}{% endif %}">
 						{% if training %}Einsatzmodus{% else %}Trainingsmodus{% endif %}
@@ -75,6 +75,8 @@
 		{% block status %}{% endblock %}
 		</div>
 	</header>
+	<!-- Rückmeldungen, wird von toast.js befüllt. Vor dem Inhalt: auf dem Handy schieben sie ihn nach unten -->
+	<div id="toasts" class="do-not-print" role="region" aria-label="Rückmeldungen" aria-live="polite"></div>
 	<main class="content" id="inhalt" tabindex="-1">
 	{% if error %}
 		<p class="Hinweis Fehler" role="alert">{{ error }}</p>
@@ -82,7 +84,5 @@
 	{% block content %}
 	{% endblock %}
 	</main>
-	<!-- Rückmeldungen, wird von toast.js befüllt -->
-	<div id="toasts" class="do-not-print" role="region" aria-label="Rückmeldungen" aria-live="polite"></div>
 </body>
 </html>

@@ -6,6 +6,7 @@ benoetigt, wodurch das Container-Image deutlich schlanker bleibt.
 """
 
 import io
+import re
 from pathlib import Path
 
 from django.utils import timezone
@@ -474,7 +475,9 @@ def build_einsatz_pdf(context):
             story.append(_fahrzeugzeile(text, s, farbe))
             story.append(Spacer(1, 3))
         for z in externe:
-            text = (f"<b>{escape(str(z.Name))} (extern)</b> | Besatzung: "
+            # Der Zusatz kann schon mit eingegeben worden sein
+            name = re.sub(r"\s*\(extern\)\s*$", "", str(z.Name), flags=re.IGNORECASE)
+            text = (f"<b>{escape(name)} (extern)</b> | Besatzung: "
                     f"{z.Zugfuehrer}/{z.Gruppenfuehrer}/{z.Mannschaft} | AGT: {z.Atemschutz}")
             story.append(_fahrzeugzeile(text, s, colors.HexColor("#dddddd")))
             story.append(Spacer(1, 3))

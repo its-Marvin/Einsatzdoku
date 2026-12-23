@@ -2,10 +2,10 @@
  * Einsatzansicht: hält Meldungen, Stärken, Fahrzeuge, Personen, Aufgaben und
  * Grunddaten auf dem Stand des zentralen Stores (state-store.js).
  */
-import {subscribe, subscribeStatus, start} from './state-store.js';
+import {subscribe, subscribeStatus, start, getState} from './state-store.js';
 import {initEingaben} from './formulare.js';
 import {zeigeStatus} from './status.js';
-import {toast} from './toast.js';
+import {toast, schliesse} from './toast.js';
 import {renderAufgaben} from './aufgaben.js';
 
 const HERVORHEBUNG = 6000;
@@ -158,33 +158,193 @@ function renderFahrzeuge(state) {
     }));
 }
 
+/*
+ * Jede Stärke geht mit dem Stand ab, den der Benutzer vor sich hatte: {Name:
+ * "0/1/8/4"}. Der Server lehnt ab, wenn inzwischen jemand anderes korrigiert
+ * hat. Beim erneuten Absenden derselben Eingabe gilt weiter der Stand des
+ * ersten Versuchs, sonst wäre die fremde Korrektur unbemerkt überschrieben.
+ */
+function angezeigteStaerken(art) {
+    const state = getState();
+    const stand = {};
+    if (!state) {
+        return stand;
+    }
+    if (art === 'neuer_Zug') {
+        Object.entries(state.staerken).filter(([name]) => name !== 'Gesamt').forEach(([name, s]) => {
+            stand[name] = [s.zugfuehrer, s.gruppenfuehrer, s.mannschaft, s.atemschutz].join('/');
+        });
+        return stand;
+    }
+    // In Beständen aus Version 1.1 kann ein Fahrzeug mehrfach vorkommen
+    const summen = {};
+    state.fahrzeuge.forEach(f => {
+        const bisher = summen[f.Funkname] || [0, 0, 0, 0];
+        summen[f.Funkname] = [f.Zugfuehrer, f.Gruppenfuehrer, f.Mannschaft, f.Atemschutz].map((n, i) => n + bisher[i]);
+        stand[f.Funkname] = summen[f.Funkname].join('/');
+    });
+    return stand;
+}
+
+function initStaerken() {
+    ['neues_Fahrzeug', 'neuer_Zug'].map(name => document.forms[name]).filter(Boolean).forEach(form => {
+        // Eingabe -> Stand beim ersten Versuch
+        const ausgang = new Map();
+        // Eigene Änderungen, die der geladene Stand noch nicht enthält
+        const eigene = new Map();
+        const eingabe = daten => JSON.stringify(['Name', 'Besatzung', 'Atemschutz'].map(name => daten.get(name).trim()));
+
+        form.addEventListener('vorbereiten', ({detail: {daten}}) => {
+            const stand = angezeigteStaerken(form.name);
+            const version = getState() ? getState().version : 0;
+            eigene.forEach((eintrag, name) => {
+                if (eintrag.version > version) {
+                    stand[name] = eintrag.wert;
+                }
+            });
+            if (!ausgang.has(eingabe(daten))) {
+                ausgang.set(eingabe(daten), JSON.stringify(stand));
+            }
+            daten.set('Vorher', ausgang.get(eingabe(daten)));
+        });
+        form.addEventListener('beantwortet', ({detail: {daten, ergebnis}}) => {
+            if (ergebnis.status === 'ok') {
+                ausgang.clear();
+                Object.entries(ergebnis.daten.stand).forEach(([name, wert]) =>
+                    eigene.set(name, {wert, version: ergebnis.daten.version}));
+            } else if (ergebnis.status === 'abgelehnt' && ergebnis.daten.vorher) {
+                // Der Konflikt wurde angezeigt, erneutes Absenden ist dann Absicht
+                ausgang.set(eingabe(daten), ergebnis.daten.vorher.Vorher);
+            }
+        });
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Beteiligte Personen
 // ---------------------------------------------------------------------------
+const PERSONENFELDER = ['Nachname', 'Vorname', 'Rolle', 'Notizen'];
+// Hier steht der Wert, von dem der Benutzer beim Ändern ausgegangen ist
+const VORHER = {Rolle: 'VorherRolle', Notizen: 'Vorher'};
+
+/* Ausgangswert eines Felds; gleicher Text gilt dann nicht als ungesendete Eingabe */
+function ausgangswert(feld, wert) {
+    feld.defaultValue = wert;
+    if (feld.name in VORHER) {
+        feld.form.elements[VORHER[feld.name]].value = wert;
+    }
+}
+
+/* Hat jemand im Formular etwas eingegeben, das noch nicht gespeichert ist? */
+function personBegonnen() {
+    const felder = document.forms.neue_Person.elements;
+    return PERSONENFELDER.some(name => felder[name].value.trim() !== felder[name].defaultValue.trim());
+}
+
 /* Mit gesetzter "Person" ändert das Formular diese, sonst legt es eine neue an */
 function personenmodus(person) {
     const form = document.forms.neue_Person;
     form.elements.Person.value = person ? person.pk : '';
-    form.elements.Vorher.value = person ? person.Notizen : '';
+    PERSONENFELDER.forEach(name => ausgangswert(form.elements[name], person ? person[name] : ''));
     form.elements.Nachname.readOnly = Boolean(person);
     form.elements.Vorname.readOnly = Boolean(person);
     form.querySelector('[type=submit]').value = person ? 'Änderung speichern' : 'Hinzufügen';
     form.querySelector('[type=reset]').hidden = !person;
 }
 
-function personUebernehmen(person) {
+function personUebernehmen(pk, verzichtbar = null) {
+    const person = getState().personen.find(eine => eine.pk === pk);
+    if (!person) {
+        return;
+    }
     const felder = document.forms.neue_Person.elements;
-    ['Nachname', 'Vorname', 'Rolle', 'Notizen'].forEach(name => {
-        felder[name].value = person[name];
-    });
+    const getippt = JSON.stringify(PERSONENFELDER.map(name => felder[name].value));
+    // "Verwerfen" gilt nur für den Text, zu dem gefragt wurde
+    if (personBegonnen() && getippt !== verzichtbar) {
+        if (felder.Person.value === String(person.pk)) {
+            // Diese Person wird gerade geändert, der getippte Text bleibt stehen
+            felder.Notizen.focus();
+            return;
+        }
+        toast('Bei „Beteiligte Personen“ steht noch eine nicht gespeicherte Eingabe.', {
+            art: 'fehler',
+            schluessel: 'person-verwerfen',
+            aktion: {
+                text: 'Verwerfen und „' + person.Nachname + ', ' + person.Vorname + '“ ändern',
+                klick: () => personUebernehmen(pk, getippt)
+            }
+        });
+        return;
+    }
+    schliesse('person-verwerfen');
+    const eigene = unklarePersonen.get(String(pk));
+    if (eigene && Object.keys(VORHER).every(name => eigene[name].includes(person[name]))) {
+        // Angekommen, der angezeigte Stand enthält die eigene Änderung
+        unklarePersonen.delete(String(pk));
+    }
     personenmodus(person);
+    PERSONENFELDER.forEach(name => { felder[name].value = person[name]; });
     felder.Notizen.focus();
+}
+
+// Je Person: gesendete Werte, deren Antwort verloren ging. Sie können
+// gespeichert sein. Der Server erkennt sie damit als eigene Änderung, die der
+// Benutzer auch wieder zurücknehmen darf
+const unklarePersonen = new Map();
+const UNKLAR = {Rolle: 'UnklarRolle', Notizen: 'Unklar'};
+
+function personVorbereiten({detail: {daten}}) {
+    const eigene = unklarePersonen.get(daten.get('Person'));
+    Object.entries(UNKLAR).forEach(([name, feld]) => {
+        daten.delete(feld);
+        (eigene ? eigene[name] : []).forEach(wert => daten.append(feld, wert));
+    });
+}
+
+/* Nach der Antwort kann im Formular schon weitergetippt worden sein */
+function personBeantwortet({detail: {daten, ergebnis}}) {
+    const felder = document.forms.neue_Person.elements;
+    const pk = daten.get('Person');
+    if (ergebnis.status === 'ok') {
+        schliesse('person-verwerfen');
+    }
+    if (pk && ergebnis.status === 'unklar') {
+        const eigene = unklarePersonen.get(pk) || {Rolle: [], Notizen: []};
+        Object.keys(eigene).forEach(name => eigene[name].push(daten.get(name).trim()));
+        unklarePersonen.set(pk, eigene);
+    } else if (pk && (ergebnis.status === 'ok' || (ergebnis.daten && ergebnis.daten.aktuell))) {
+        unklarePersonen.delete(pk);
+    }
+    if (!daten.get('Person') || felder.Person.value !== daten.get('Person')) {
+        return;
+    }
+    Object.keys(VORHER).forEach(name => {
+        const feld = felder[name];
+        if (ergebnis.status === 'ok') {
+            ausgangswert(feld, daten.get(name));
+        } else if (ergebnis.status === 'abgelehnt' && ergebnis.daten.aktuell) {
+            // Der Konflikt wurde angezeigt, erneutes Speichern ist dann Absicht.
+            // Nicht angefasste Felder übernehmen den Stand des anderen Geräts
+            const unberuehrt = feld.value.trim() === feld.defaultValue.trim();
+            ausgangswert(feld, ergebnis.daten.aktuell[name]);
+            if (unberuehrt) {
+                feld.value = ergebnis.daten.aktuell[name];
+            }
+        }
+    });
 }
 
 function initPersonen() {
     const form = document.forms.neue_Person;
     if (form) {
         form.addEventListener('reset', () => personenmodus(null));
+        form.addEventListener('vorbereiten', personVorbereiten);
+        form.addEventListener('beantwortet', personBeantwortet);
+        form.addEventListener('input', () => {
+            if (!personBegonnen()) {
+                schliesse('person-verwerfen');
+            }
+        });
     }
 }
 
@@ -202,7 +362,7 @@ function renderPersonen(state) {
             knopf.type = 'button';
             knopf.dataset.pk = person.pk;
             knopf.setAttribute('aria-label', person.Nachname + ', ' + person.Vorname + ' ändern');
-            knopf.addEventListener('click', () => personUebernehmen(person));
+            knopf.addEventListener('click', () => personUebernehmen(person.pk));
             li.append(knopf);
         }
         if (person.Notizen) {
@@ -223,16 +383,25 @@ function renderPersonen(state) {
  * Stärke "0/1/5": Schrägstriche ergänzen. Mehr als drei Ziffern bleiben
  * unverändert stehen und werden beim Absenden bemängelt. Weder abschneiden
  * noch ins nächste Feld springen: aus "0/1/12" würde sonst 0/1/1 mit 2 AGT.
+ * Wer eine Ziffer in der Mitte löscht oder ersetzt, bekommt keine Hilfe, sonst
+ * rücken die übrigen Ziffern an eine andere Stelle.
  */
 function initBesatzung() {
+    function ergaenzen(feld) {
+        const ziffern = feld.value.replace(/[^0-9]/g, '');
+        const vollstaendig = feld.value.split('/').slice(0, -1).every(teil => teil.length === 1);
+        if (ziffern.length <= 3 && vollstaendig) {
+            feld.value = ziffern.split('').join('/');
+        }
+    }
     document.querySelectorAll('[data-besatzung]').forEach(feld => {
-        feld.addEventListener('input', () => {
-            const ziffern = feld.value.replace(/[^0-9]/g, '');
-            const neu = ziffern.length <= 3 ? ziffern.split('').join('/') : feld.value;
-            if (feld.value !== neu) {
-                feld.value = neu;
+        feld.addEventListener('input', event => {
+            const geloescht = (event.inputType || '').startsWith('delete');
+            if (!geloescht && feld.selectionStart === feld.value.length) {
+                ergaenzen(feld);
             }
         });
+        feld.addEventListener('change', () => ergaenzen(feld));
     });
 }
 
@@ -263,10 +432,13 @@ function initAutoPdf() {
     }
 }
 
-/* Am Rechner sofort schreibbereit; auf dem Handy würde das die Tastatur öffnen */
+/*
+ * Am Rechner sofort schreibbereit; auf dem Handy würde das die Tastatur öffnen.
+ * Nicht, wenn während des Ladens schon jemand ein anderes Feld ausfüllt.
+ */
 function initFokus() {
     const inhalt = document.getElementById('MeldungInhalt');
-    if (inhalt && window.matchMedia('(min-width: 1000px)').matches) {
+    if (inhalt && document.activeElement === document.body && window.matchMedia('(min-width: 1000px)').matches) {
         inhalt.focus();
     }
 }
@@ -275,6 +447,7 @@ initEingaben();
 initFokus();
 initBesatzung();
 initPersonen();
+initStaerken();
 initZugauswahl();
 initAutoPdf();
 subscribeStatus(zeigeStatus);

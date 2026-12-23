@@ -25,7 +25,7 @@
 			<div class="Formular">
 				<form name="neuer_Einsatz"
 					  action="{% if training %}{% url 'doku:neuesTraining' %}{% else %}{% url 'doku:neuerEinsatz' %}{% endif %}"
-					  method="post" autocomplete="off" class="js-live-form"
+					  method="post" autocomplete="off" class="js-live-form" data-ziel=""
 					  data-unklar="Es ist unklar, ob der Einsatz angelegt wurde. Bitte zuerst in der Übersicht nachsehen.">
 					{% csrf_token %}
 					{% include "doku/_ortauswahl.html" %}

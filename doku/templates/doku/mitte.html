@@ -3,7 +3,7 @@
 	<h2 class="Mitteltitel">{% if einsatz.Training %}Trainings-{% endif %}Meldungen / Einsatzverlauf</h2>
 	{% if bearbeitbar %}
 	<div class="Formular">
-		<form name="neue_Meldung" class="js-live-form" action="{% url 'doku:neueMeldung' einsatz.Nummer %}" method="post" autocomplete="off"
+		<form name="neue_Meldung" class="js-live-form" data-titel="Meldung" action="{% url 'doku:neueMeldung' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob die Meldung gespeichert wurde. Bitte erneut absenden, sie wird dadurch nicht doppelt eingetragen.">
 			{% csrf_token %}
 			<!-- Eindeutiger Schlüssel je Eintrag, wird von formulare.js gesetzt -->

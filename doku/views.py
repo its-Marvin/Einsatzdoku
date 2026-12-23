@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import time
+import unicodedata
 import uuid
 
 from asgiref.sync import sync_to_async
@@ -122,10 +123,11 @@ def _bereits_gespeichert(neu):
     alt = type(neu).objects.filter(Schluessel=neu.Schluessel).first()
     if alt is None:
         return False
-    inhalt = ('Einsatz_id', 'Text') if isinstance(neu, Aufgabe) else ('Einsatz_id', 'Inhalt', 'Wichtig')
+    # Den Text einer Aufgabe kann inzwischen jemand geaendert haben
+    inhalt = ('Einsatz_id', 'Autor_id') if isinstance(neu, Aufgabe) else ('Einsatz_id', 'Inhalt', 'Wichtig')
     if any(getattr(alt, feld) != getattr(neu, feld) for feld in inhalt):
         # Niemals "gespeichert" melden, wenn etwas anderes gespeichert ist
-        raise Eingabefehler("Die Eingabe wurde nicht gespeichert. Bitte noch einmal absenden.")
+        raise Eingabefehler("Die Eingabe wurde nicht gespeichert. Bitte noch einmal absenden.", schluesselVergeben=True)
     return True
 
 
@@ -148,20 +150,25 @@ def _gesperrt(einsatz_id):
     Alle Schreibzugriffe auf einen Einsatz laufen dadurch nacheinander: keine
     doppelten Fahrzeuge, keine Meldung nach Einsatzende.
     """
-    return get_object_or_404(Einsatz.objects.select_for_update(), pk=einsatz_id)
+    # no_key: vertraegt sich mit den Fremdschluesselpruefungen anderer
+    # Transaktionen, z.B. beim Loeschen von Zuegen im Adminbereich (Deadlock)
+    return get_object_or_404(Einsatz.objects.select_for_update(no_key=True), pk=einsatz_id)
 
 
-def _offen(einsatz_id):
-    einsatz = _gesperrt(einsatz_id)
+def _nicht_beendet(einsatz):
     if einsatz.Ende:
         raise EinsatzBeendet
     return einsatz
 
 
-def _gespeichert(request, einsatz_id, ziel=None):
+def _offen(einsatz_id):
+    return _nicht_beendet(_gesperrt(einsatz_id))
+
+
+def _gespeichert(request, einsatz_id, ziel=None, **weitere):
     """Erfolgsantwort: JSON fuer fetch, sonst klassischer Redirect."""
     if wants_json(request):
-        return JsonResponse({'ok': True, 'version': EinsatzRevision.get_version(einsatz_id)})
+        return JsonResponse({'ok': True, 'version': EinsatzRevision.get_version(einsatz_id), **weitere})
     return HttpResponseRedirect(ziel or reverse('doku:einsatz', args=[einsatz_id]))
 
 
@@ -359,6 +366,19 @@ def _einsatz_anlegen(request, training):
     return HttpResponseRedirect(ziel)
 
 
+def _getrimmt(wert):
+    """Version 1.1 hat Leerzeichen am Rand mitgespeichert, Eingaben kommen ohne an."""
+    return wert.strip() if isinstance(wert, str) else wert
+
+
+def _lesen_oder_none(lesen, feld):
+    """Der Ausgangswert kann ein Altwert sein, der als Eingabe nicht erlaubt waere."""
+    try:
+        return lesen(feld)
+    except Eingabefehler:
+        return None
+
+
 def _grunddatum_setzen(request, einsatz_id, feld, lesen):
     """Aendert genau ein Feld, damit gleichzeitige Aenderungen erhalten bleiben.
 
@@ -366,15 +386,16 @@ def _grunddatum_setzen(request, einsatz_id, feld, lesen):
     Wert, den der Benutzer beim Bearbeiten vor sich hatte.
     """
     einsatz = _gesperrt(einsatz_id)
-    wert, aktuell = lesen(), getattr(einsatz, feld)
+    wert, aktuell = lesen(), _getrimmt(getattr(einsatz, feld))
     if wert == aktuell:
         # Auch die Wiederholung nach einer verlorenen Antwort
         return _gespeichert(request, einsatz_id)
     # Nach Einsatzende duerfen nur noch Luecken gefuellt werden
     if einsatz.Ende and aktuell not in (None, ""):
         raise EinsatzBeendet
-    if 'Vorher' in request.POST and lesen('Vorher') != aktuell:
-        text = "" if aktuell is None else str(aktuell)
+    text = "" if aktuell is None else str(aktuell)
+    if 'Vorher' in request.POST and request.POST['Vorher'].strip() != text \
+            and (aktuell is None or _lesen_oder_none(lesen, 'Vorher') != aktuell):
         raise Eingabefehler(f"Auf einem anderen Gerät wurde inzwischen „{text}“ eingetragen." if text
                             else "Der Eintrag wurde inzwischen auf einem anderen Gerät gelöscht.", aktuell=text)
     setattr(einsatz, feld, wert)
@@ -414,8 +435,7 @@ def _objekt_im_einsatz(modell, einsatz, pk, fehler):
 def _einmal_speichern(request, einsatz, neu):
     # Vor der Ende-Pruefung: eine Wiederholung nach verlorener Antwort ist kein Fehler
     if not _bereits_gespeichert(neu):
-        if einsatz.Ende:
-            raise EinsatzBeendet
+        _nicht_beendet(einsatz)
         _speichern(neu)
     return _gespeichert(request, einsatz.pk)
 
@@ -434,26 +454,56 @@ def neue_Meldung(request, einsatz_id):
     return _einmal_speichern(request, einsatz, neu)
 
 
+def _person_aendern(request, einsatz, person, eingaben):
+    """Schreibt nur, was der Benutzer geaendert hat; der Rest bleibt auf dem neuesten Stand.
+
+    "Unklar" sind Werte, die der Browser schon gesendet hat, ohne eine Antwort
+    zu bekommen. Stehen sie in der Datenbank, stammen sie vom Benutzer selbst:
+    er darf sie aendern und auch wieder zuruecknehmen.
+    """
+    geaendert, konflikte = [], []
+    for feld, vorher, unklar in (('Rolle', 'VorherRolle', 'UnklarRolle'), ('Notizen', 'Vorher', 'Unklar')):
+        neu, aktuell = eingaben[feld], getattr(person, feld).strip()
+        ausgangswert = _text(request, vorher, feld) if vorher in request.POST else aktuell
+        eigene = {wert.strip() for wert in request.POST.getlist(unklar)}
+        if neu == aktuell or (neu == ausgangswert and aktuell not in eigene):
+            continue
+        if aktuell != ausgangswert and aktuell not in eigene:
+            konflikte.append(f"{feld} „{aktuell}“" if aktuell else f"{feld} gelöscht")
+        setattr(person, feld, neu)
+        geaendert.append(feld)
+    if not geaendert:
+        return
+    _nicht_beendet(einsatz)
+    if konflikte:
+        person.refresh_from_db()
+        raise Eingabefehler(f"Die Person wurde inzwischen geändert: {', '.join(konflikte)}. "
+                            "Erneutes Speichern ersetzt diese Angabe.",
+                            aktuell={'Rolle': person.Rolle, 'Notizen': person.Notizen},
+                            vorher={'VorherRolle': person.Rolle, 'Vorher': person.Notizen})
+    _speichern(person, update_fields=geaendert)
+
+
 @schreibzugriff
 def neue_Person(request, einsatz_id):
-    einsatz = _offen(einsatz_id)
+    # Das Ende wird erst geprueft, wenn wirklich etwas zu schreiben ist: eine
+    # Wiederholung nach verlorener Antwort ist kein Fehler
+    einsatz = _gesperrt(einsatz_id)
     rolle = _text(request, 'Rolle', "Rolle", pflicht=True)
     notizen = _text(request, 'Notizen', "Notizen")
     # "Person" ist nur gesetzt, wenn der Benutzer bewusst "Ändern" gewaehlt hat
     if request.POST.get('Person'):
         person = _objekt_im_einsatz(Person, einsatz, request.POST['Person'],
                                     "Die Person gehört nicht zu diesem Einsatz.")
-        if person.Notizen not in (notizen, _text(request, 'Vorher', "Notizen")):
-            raise Eingabefehler(f"Die Notizen wurden inzwischen auf einem anderen Gerät geändert: „{person.Notizen}“. "
-                                "Bitte bei der Person noch einmal „Ändern“ wählen.")
-        person.Rolle, person.Notizen = rolle, notizen
-        _speichern(person, update_fields=['Rolle', 'Notizen'])
+        _person_aendern(request, einsatz, person, {'Rolle': rolle, 'Notizen': notizen})
         return _gespeichert(request, einsatz_id)
     nachname = _text(request, 'Nachname', "Nachname", pflicht=True)
     vorname = _text(request, 'Vorname', "Vorname", pflicht=True)
-    vorhanden = list(Person.objects.filter(Einsatz=einsatz, Nachname=nachname, Vorname=vorname))
-    if any((p.Rolle, p.Notizen) == (rolle, notizen) for p in vorhanden):
+    vorhanden = [p for p in Person.objects.filter(Einsatz=einsatz)
+                 if (p.Nachname.strip(), p.Vorname.strip()) == (nachname, vorname)]
+    if any((p.Rolle.strip(), p.Notizen.strip()) == (rolle, notizen) for p in vorhanden):
         return _gespeichert(request, einsatz_id)
+    _nicht_beendet(einsatz)
     if vorhanden:
         raise Eingabefehler(f"„{nachname}, {vorname}“ ist bereits erfasst. Zum Ergänzen bei der Person „Ändern“ wählen. "
                             f"Ist es jemand anderes, bitte den Vornamen ergänzen, z.B. „{vorname} jun.“.")
@@ -475,10 +525,12 @@ def neue_Aufgabe(request, einsatz_id):
 @schreibzugriff
 def aufgabe_aendern(request, einsatz_id, aufgabe_id):
     """Aendert den Text oder setzt bzw. entfernt den Haken "erledigt"."""
-    einsatz = _offen(einsatz_id)
+    einsatz = _gesperrt(einsatz_id)
     aufgabe = get_object_or_404(Aufgabe, Einsatz=einsatz, pk=aufgabe_id)
     if 'Text' in request.POST:
         neu = _aufgabentext(request, 'Text')
+        if aufgabe.Text != neu:
+            _nicht_beendet(einsatz)
         # "Vorher" ist der Text, den der Benutzer beim Bearbeiten vor sich hatte
         if aufgabe.Text not in (neu, _aufgabentext(request, 'Vorher')):
             raise Eingabefehler("Die Notiz wurde inzwischen auf einem anderen Gerät geändert. "
@@ -490,6 +542,7 @@ def aufgabe_aendern(request, einsatz_id, aufgabe_id):
         # Zielzustand statt Umschalten: zwei Geraete heben sich nicht gegenseitig auf
         erledigt = request.POST['Erledigt'] == '1'
         if erledigt != bool(aufgabe.Erledigt):
+            _nicht_beendet(einsatz)
             aufgabe.Erledigt = timezone.now() if erledigt else None
             aufgabe.save(update_fields=['Erledigt'])
     else:
@@ -497,43 +550,106 @@ def aufgabe_aendern(request, einsatz_id, aufgabe_id):
     return _gespeichert(request, einsatz_id)
 
 
-def _staerke_setzen(vorhandene, neu, staerke):
+STAERKEFELDER = ('Zugfuehrer', 'Gruppenfuehrer', 'Mannschaft', 'Atemschutz')
+
+
+def _vorherige_staerken(request):
+    """Staerken, die der Benutzer beim Absenden vor sich hatte: {Name: "0/1/8/4"}, None ohne Angabe."""
+    if 'Vorher' not in request.POST:
+        return None
+    try:
+        stand = json.loads(request.POST['Vorher'])
+    except ValueError:
+        stand = None
+    if not isinstance(stand, dict):
+        raise Eingabefehler("Die Eingabe wurde nicht gespeichert. Bitte die Seite neu laden.")
+    return stand
+
+
+def _staerke_setzen(request, einsatz, name, vorhandene, neu, staerke):
     """Traegt die Staerke in den ersten vorhandenen Eintrag ein, sonst in den neuen.
 
     In Datenbestaenden von 1.1 kann es denselben Eintrag mehrfach geben. Die
     uebrigen werden auf 0 gesetzt, damit niemand doppelt zaehlt.
     """
+    ziel = "/".join(str(staerke[feld]) for feld in STAERKEFELDER)
     erster, *weitere = vorhandene or [neu]
+    offen = []
     for eintrag, werte in [(erster, staerke), *((e, dict.fromkeys(staerke, 0)) for e in weitere)]:
+        if eintrag.pk is None or any(getattr(eintrag, feld) != wert for feld, wert in werte.items()):
+            offen.append((eintrag, werte))
+    if offen:
+        # Erst hier: eine Wiederholung nach verlorener Antwort ist auch nach dem Ende kein Fehler
+        _nicht_beendet(einsatz)
+        aktuell = "/".join(str(sum(getattr(e, feld) for e in vorhandene)) for feld in STAERKEFELDER)
+        vorher = _vorherige_staerken(request)
+        if vorhandene and vorher is not None and aktuell not in (ziel, vorher.get(name)):
+            besatzung, _, agt = aktuell.rpartition("/")
+            raise Eingabefehler(f"Für „{name}“ wurde inzwischen {besatzung} ({agt} AGT) eingetragen. "
+                                "Erneutes Absenden ersetzt diese Angabe.",
+                                vorher={'Vorher': json.dumps({**vorher, name: aktuell})})
+    for eintrag, werte in offen:
         for feld, wert in werte.items():
             setattr(eintrag, feld, wert)
         _speichern(eintrag)
+    return _gespeichert(request, einsatz.pk, stand={name: ziel})
 
 
 @schreibzugriff
 def neues_Fahrzeug(request, einsatz_id):
-    einsatz = _offen(einsatz_id)
+    einsatz = _gesperrt(einsatz_id)
     stammdaten = Fahrzeuge.objects.filter(pk=request.POST.get('Name', "")).first()
     if stammdaten is None:
         raise Eingabefehler("Das ausgewählte Fahrzeug ist nicht bekannt.")
     staerke = _staerke(request, maximum=9)
-    _staerke_setzen(list(Fahrzeug.objects.filter(Einsatz=einsatz, Name=stammdaten).order_by('pk')),
-                    Fahrzeug(Einsatz=einsatz, Name=stammdaten, Autor=request.user), staerke)
-    return _gespeichert(request, einsatz_id)
+    return _staerke_setzen(request, einsatz, stammdaten.pk,
+                           list(Fahrzeug.objects.filter(Einsatz=einsatz, Name=stammdaten).order_by('pk')),
+                           Fahrzeug(Einsatz=einsatz, Name=stammdaten, Autor=request.user), staerke)
+
+
+EXTERN = "(extern)"
+
+
+def _einheitlich(name):
+    """Mehrfache Leerzeichen und zusammengesetzte Umlaute sind auf dem Bildschirm nicht zu sehen."""
+    return unicodedata.normalize("NFC", " ".join(name.split()))
+
+
+def _reservierte_zugnamen(eigene):
+    return {_einheitlich(name).casefold() for name in eigene} | {"gesamt"}
+
+
+def _externer_name(name, reserviert):
+    """Name einer externen Einheit in der Anzeige.
+
+    Eine externe Einheit namens "Zug 1" ist nicht der eigene Zug 1 und heisst
+    deshalb "Zug 1 (extern)", egal ob mit oder ohne den Zusatz eingegeben.
+    """
+    name = _einheitlich(name)
+    stamm = name[:-len(EXTERN)].rstrip() if name.casefold().endswith(EXTERN) else ""
+    if stamm:
+        return f"{stamm} {EXTERN}"
+    return f"{name} {EXTERN}" if name.casefold() in reserviert else name
 
 
 @schreibzugriff
 def add_extra_zug(request, einsatz_id):
-    einsatz = _offen(einsatz_id)
-    name = _text(request, 'Name', "Name", pflicht=True)
+    einsatz = _gesperrt(einsatz_id)
+    name = _einheitlich(_text(request, 'Name', "Name", pflicht=True))
     staerke = _staerke(request, maximum=999)
-    alle = list(ZugExtra.objects.filter(Einsatz=einsatz).order_by('pk'))
-    # "zug 1" meint "Zug 1", aber nur, wenn es keinen genauen Treffer gibt
-    vorhandene = [z for z in alle if z.Name == name] or [z for z in alle if z.Name.casefold() == name.casefold()][:1]
-    if not vorhandene and name.casefold() == "gesamt":
+    reserviert = _reservierte_zugnamen(Zug.objects.values_list('Name', flat=True))
+    # Verglichen wird, was auf dem Bildschirm steht: sonst entsteht beim
+    # Korrigieren ein zweiter Eintrag, der unbemerkt mitzaehlt
+    anzeige = _externer_name(name, reserviert)
+    alle = [(_externer_name(z.Name, reserviert), z)
+            for z in ZugExtra.objects.filter(Einsatz=einsatz).order_by('pk')]
+    if not any(n == anzeige for n, _ in alle):
+        # "zug 1" meint "Zug 1", aber nur, wenn es keinen genauen Treffer gibt
+        anzeige = next((n for n, _ in alle if n.casefold() == anzeige.casefold()), anzeige)
+    vorhandene = [z for n, z in alle if n == anzeige]
+    if not vorhandene and anzeige.casefold() == f"gesamt {EXTERN}":
         raise Eingabefehler("\"Gesamt\" ist für die Summe reserviert. Bitte einen anderen Namen wählen.")
-    _staerke_setzen(vorhandene, ZugExtra(Einsatz=einsatz, Name=name), staerke)
-    return _gespeichert(request, einsatz_id)
+    return _staerke_setzen(request, einsatz, anzeige, vorhandene, ZugExtra(Einsatz=einsatz, Name=name), staerke)
 
 
 @schreibzugriff
@@ -568,8 +684,10 @@ def _neue_einsatzstelle(request, einsatz):
     stelle = Einsatzstellen(Einsatz=einsatz, Ort=ort, OrtFrei=freitext, Name=name)
     meldung = Meldung(Einsatz=einsatz, Autor=request.user, Inhalt=f"Neue Einsatzstelle: {_stellenname(stelle)}",
                       Schluessel=_schluessel(request))
+    # Vor der Ende-Pruefung, siehe _einmal_speichern
     if _bereits_gespeichert(meldung):
         return
+    _nicht_beendet(einsatz)
     _speichern(stelle)
     if anmerkungen:
         Einsatzstellen_Notizen.objects.create(Einsatz=einsatz, Einsatzstelle=stelle, Notiz=anmerkungen)
@@ -580,10 +698,11 @@ def _einsatzstelle_bearbeiten(request, einsatz):
     stelle = _objekt_im_einsatz(Einsatzstellen, einsatz, request.POST['Einsatzstelle'],
                                 "Die Einsatzstelle gehört nicht zu diesem Einsatz.")
     if 'DONE' in request.POST:
-        if stelle.Einheit is None:
-            raise Eingabefehler("Die Einsatzstelle ist noch keiner Einheit zugewiesen.")
         if stelle.Abgeschlossen:
             return
+        _nicht_beendet(einsatz)
+        if stelle.Einheit is None:
+            raise Eingabefehler("Die Einsatzstelle ist noch keiner Einheit zugewiesen.")
         stelle.Abgeschlossen = timezone.now()
         stelle.save(update_fields=['Abgeschlossen'])
         _automatische_meldung(request, einsatz,
@@ -593,6 +712,7 @@ def _einsatzstelle_bearbeiten(request, einsatz):
                                      "Die Einheit gehört nicht zu diesem Einsatz.")
         if stelle.Einheit == einheit:
             return
+        _nicht_beendet(einsatz)
         if stelle.Einheit is not None:
             raise Eingabefehler(f"Die Einsatzstelle wurde bereits von \"{stelle.Einheit.Name}\" übernommen.")
         stelle.Einheit = einheit
@@ -607,6 +727,7 @@ def _einsatzstelle_bearbeiten(request, einsatz):
 def _neue_einheit(request, einsatz):
     name = _text(request, 'Name', "Der Name", pflicht=True)
     if not Einheiten.objects.filter(Einsatz=einsatz, Name=name).exists():
+        _nicht_beendet(einsatz)
         _speichern(Einheiten(Einsatz=einsatz, Name=name))
 
 
@@ -623,7 +744,7 @@ def _oel_aktion(request, einsatz_id):
     try:
         # Eigener Savepoint: im Fehlerfall wird die Ansicht noch gerendert
         with transaction.atomic():
-            einsatz = _offen(einsatz_id)
+            einsatz = _gesperrt(einsatz_id)
             if 'neueEinsatzstelle' in request.POST:
                 _neue_einsatzstelle(request, einsatz)
             elif 'Einsatzstelle' in request.POST:
@@ -701,10 +822,9 @@ def berechne_summe_personal(einsatz_id, fahrzeuge=None, extra_zuege=None):
 
     summe = {name: leer() for name in Zug.objects.order_by('pk').values_list('Name', flat=True)}
     gesamt = leer()
-    # Eine externe Einheit namens "Zug 1" ist nicht der eigene Zug 1
-    vergeben = {name.casefold() for name in summe} | {"gesamt"}
+    reserviert = _reservierte_zugnamen(summe)
     eintraege = [(f.Name.Zug.Name, f) for f in fahrzeuge] \
-        + [(f"{z.Name} (extern)" if z.Name.casefold() in vergeben else z.Name, z) for z in extra_zuege]
+        + [(_externer_name(z.Name, reserviert), z) for z in extra_zuege]
     for name, eintrag in eintraege:
         for ziel in (summe.setdefault(name, leer()), gesamt):
             ziel['zugfuehrer'] += eintrag.Zugfuehrer

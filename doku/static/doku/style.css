@@ -290,7 +290,7 @@ input[type=submit], .Knopf, .Toolbox a, .Bearbeiten, .Feldhinweis button, .Toast
 	cursor: pointer;
 }
 input[type=submit]:hover, .Toolbox a:hover, .Knopf:hover { background-color: var(--sec-bg-color); }
-input[type=submit]:disabled { opacity: .5; cursor: progress; }
+input[type=submit]:disabled, [data-sendet] input[type=submit] { opacity: .5; cursor: progress; }
 
 .Bestaetigung { display: flex; gap: 6px; }
 .Bestaetigung input[type=submit] { flex: 1; margin: 0; }
@@ -367,7 +367,7 @@ input[type=submit]:disabled { opacity: .5; cursor: progress; }
 	font-size: 85%;
 }
 
-/* Sichtbar, wenn kein Skript innerhalb von zehn Sekunden "live-bereit" setzt */
+/* Sichtbar, wenn kein Skript innerhalb von 20 Sekunden "live-bereit" setzt */
 .Startwarnung {
 	position: fixed;
 	inset: 0 0 auto 0;
@@ -379,7 +379,7 @@ input[type=submit]:disabled { opacity: .5; cursor: progress; }
 	font-weight: bold;
 	text-align: center;
 	visibility: hidden;
-	animation: startwarnung 0s 10s forwards;
+	animation: startwarnung 0s 20s forwards;
 }
 .Startwarnung a { color: inherit !important; }
 .live-bereit .Startwarnung { display: none; }
@@ -387,17 +387,30 @@ input[type=submit]:disabled { opacity: .5; cursor: progress; }
 
 /* ###################### Einblendungen ######################### */
 #toasts {
-	/* Mitte statt rechts: dort liegen Eingabefelder und Knöpfe */
-	position: fixed;
-	inset: auto 14px 14px;
-	z-index: 50;
+	/* Auf dem Handy über dem Inhalt, damit kein Eingabefeld verdeckt wird */
+	position: sticky;
+	top: 0;
+	/* Unter den aufgeklappten Menüs (20) */
+	z-index: 15;
 	display: grid;
-	margin: 0 auto;
 	gap: 8px;
-	width: min(440px, calc(100vw - 28px));
+	max-height: 40vh;
+	overflow-y: auto;
+}
+@media only screen and (min-width: 1000px) {
+	#toasts {
+		/* Mitte statt rechts: dort liegen Eingabefelder und Knöpfe */
+		position: fixed;
+		inset: auto 14px 14px;
+		z-index: 50;
+		max-height: 80vh;
+		margin: 0 auto;
+		width: min(440px, calc(100vw - 28px));
+	}
 }
 .Toast {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 10px;
 	padding: 12px;
@@ -406,6 +419,8 @@ input[type=submit]:disabled { opacity: .5; cursor: progress; }
 	color: #fff;
 	box-shadow: 0 2px 12px rgba(0, 0, 0, .6);
 }
-.Toast > span { flex: 1; }
+.Toast > span { flex: 1 1 200px; white-space: pre-line; overflow-wrap: anywhere; }
+/* Mehrere Knöpfe stehen gemeinsam unter dem Text */
+.Toast-mehrzeilig > span { flex-basis: 100%; }
 .Toast-fehler { border-left: 8px solid #ffcc00; background-color: #700; }
 .Toast button, .Toast a.Toast-aktion { padding: 5px 10px; background-color: #444; color: #fff; text-decoration: none; }

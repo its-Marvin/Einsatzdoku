@@ -2,6 +2,7 @@
 import asyncio
 import datetime
 import importlib
+import json
 import os
 import threading
 from unittest import mock, skipUnless
@@ -9,18 +10,19 @@ from unittest import mock, skipUnless
 from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import ProtectedError
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from doku import live
+from doku import live, pdf
 from doku.anmeldung import MAX_FEHLVERSUCHE
+from doku.forms import ZugForm
 from doku.models import (
     Aufgabe, Einheiten, Einsatz, EinsatzRevision, Einsatzstellen, Einsatzstellen_Notizen, Einstellungen, Fahrzeug, Fahrzeuge,
-    Meldung, Ort, Zug, ZugExtra,
+    Meldung, Ort, Person, Zug, ZugExtra,
 )
 from doku.pdf import MAX_BLOCK_ZEICHEN, _lokal, _textbloecke
 from doku.tests import EinsatzTestMixin
@@ -667,12 +669,244 @@ class ZweiteDurchsichtTests(Basis):
         self.assertEqual(self.client.get(self.url('einsatzPDFExport')).content[:4], b"%PDF")
 
 
+class DritteDurchsichtTests(Basis):
+    """Fehler aus der dritten Durchsicht vom 23.12.2026."""
+    SCHLUESSEL = WiederholungTests.SCHLUESSEL
+
+    def staerken(self):
+        return self.client.get(self.url('einsatzState')).json()['staerken']
+
+    def test_externe_einheit_unter_angezeigtem_namen_korrigieren(self):
+        """Der Bildschirm zeigt "Zug 1 (extern)", gespeichert ist "Zug 1"."""
+        def eintragen(name, mannschaft):
+            antwort = self.senden('neuerZug', {'Name': name, 'Besatzung': f"0/0/{mannschaft}", 'Atemschutz': "0"})
+            self.assertEqual(antwort.status_code, 200, antwort.content)
+        vorher, anzahl = self.staerken()['Gesamt']['mannschaft'], ZugExtra.objects.count()
+        eintragen("Zug 1", 18)
+        for name in ("Zug 1 (extern)", "zug 1 (EXTERN)", "Zug 1  (extern)", "Zug 1"):
+            eintragen(name, 12)
+            self.assertEqual(self.staerken()['Gesamt']['mannschaft'], vorher + 12, name)
+            self.assertEqual(self.staerken()['Zug 1 (extern)']['mannschaft'], 12)
+        self.assertEqual(ZugExtra.objects.count(), anzahl + 1)
+
+    def test_externe_einheiten_aus_altbestand(self):
+        ZugExtra.objects.all().delete()
+        for name in ("Zug 1", "Zug 1 (extern)", "DRK ", "THW", "THW (extern)"):
+            ZugExtra.objects.create(Einsatz=self.einsatz, Name=name, Zugfuehrer=0, Gruppenfuehrer=0, Mannschaft=5,
+                                    Atemschutz=0)
+        for name in ("Zug 1 (extern)", "DRK", "THW (extern)"):
+            self.senden('neuerZug', {'Name': name, 'Besatzung': "0/0/2", 'Atemschutz': "0"})
+        staerken = self.staerken()
+        self.assertEqual({n: staerken[n]['mannschaft'] for n in ("Zug 1 (extern)", "DRK", "THW", "THW (extern)")},
+                         {"Zug 1 (extern)": 2, "DRK": 2, "THW": 5, "THW (extern)": 2})
+        self.assertEqual(ZugExtra.objects.count(), 5)
+
+    def test_gesamt_auch_mit_zusatz_reserviert(self):
+        for name in ("Gesamt", "gesamt (extern)"):
+            antwort = self.senden('neuerZug', {'Name': name, 'Besatzung': "0/0/2", 'Atemschutz': "0"})
+            self.assertEqual(antwort.status_code, 400)
+        self.assertFalse(ZugForm({'Name': "GESAMT", 'Farbe': "#bbbbbb"}).is_valid())
+        self.assertTrue(ZugForm({'Name': "Zug 9", 'Farbe': "#bbbbbb"}).is_valid())
+
+    def person_aendern(self, **daten):
+        return self.senden('neuePerson', {'Person': self.person.pk, 'Rolle': "Zeugin", 'VorherRolle': "Zeugin",
+                                          'Notizen': "", 'Vorher': "", **daten})
+
+    def test_person_von_zwei_geraeten(self):
+        self.person = Person.objects.create(Einsatz=self.einsatz, Nachname="Kern", Vorname="Ida", Rolle="Zeugin")
+        # A hat noch "Zeugin" vor sich und ergaenzt nur die Notizen
+        self.assertEqual(self.person_aendern(Rolle="Verletzte").status_code, 200)
+        self.assertEqual(self.person_aendern(Notizen="RTW 1").status_code, 200)
+        self.person.refresh_from_db()
+        self.assertEqual((self.person.Rolle, self.person.Notizen), ("Verletzte", "RTW 1"))
+        # Beide haben die Rolle geaendert
+        antwort = self.person_aendern(Rolle="Fahrerin", Notizen="RTW 1", Vorher="RTW 1")
+        self.assertEqual(antwort.status_code, 400)
+        self.assertIn("Rolle „Verletzte“", antwort.json()['error'])
+        self.assertEqual(antwort.json()['aktuell'], {'Rolle': "Verletzte", 'Notizen': "RTW 1"})
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.Rolle, "Verletzte")
+
+    def test_altbestand_mit_leerzeichen_am_rand(self):
+        """Version 1.1 hat Eingaben ungekuerzt gespeichert."""
+        Einsatz.objects.filter(pk=self.einsatz.pk).update(Adresse="Hauptstr. 3 ", Einsatzleiter=" Meier", extNummer=-5)
+        for name, feld, alt, neu in (('adresse', 'adresse', "Hauptstr. 3 ", "Hauptstr. 5"),
+                                     ('einsatzleiter', 'einsatzleiter', " Meier", "Schulze"),
+                                     ('einsatznummer', 'extENr', "-5", "17")):
+            self.assertEqual(self.senden(name, {feld: neu, 'Vorher': "fremd" if feld != 'extENr' else "4"}).status_code, 400)
+            antwort = self.senden(name, {feld: neu, 'Vorher': alt})
+            self.assertEqual(antwort.status_code, 200, antwort.content)
+        self.einsatz.refresh_from_db()
+        self.assertEqual((self.einsatz.Adresse, self.einsatz.Einsatzleiter, self.einsatz.extNummer),
+                         ("Hauptstr. 5", "Schulze", 17))
+        self.person = Person.objects.create(Einsatz=self.einsatz, Nachname="Kern ", Vorname="Ida", Rolle="Zeugin ",
+                                            Notizen="RTW 1 ")
+        self.assertEqual(self.person_aendern(Rolle="Fahrerin", VorherRolle="Zeugin ", Notizen="RTW 2",
+                                             Vorher="RTW 1 ").status_code, 200)
+        # Keine zweite Kern, Ida
+        daten = {'Nachname': "Kern", 'Vorname': "Ida", 'Rolle': "Zeugin"}
+        self.assertEqual(self.senden('neuePerson', daten).status_code, 400)
+
+    def test_wiederholung_einer_inzwischen_geaenderten_aufgabe(self):
+        daten = {'Text': "Pumpe holen", 'Schluessel': self.SCHLUESSEL}
+        self.senden('neueAufgabe', daten)
+        Aufgabe.objects.update(Text="Pumpe ist da")
+        self.assertEqual(self.senden('neueAufgabe', daten).status_code, 200)
+        self.assertEqual(Aufgabe.objects.get().Text, "Pumpe ist da")
+        self.client.force_login(get_user_model().objects.create_user("bert"))
+        self.assertEqual(self.senden('neueAufgabe', daten).status_code, 400)
+
+    def test_wiederholung_einer_einsatzstelle_nach_dem_ende(self):
+        daten = {'neueEinsatzstelle': "1", 'Name': "Keller", 'Ort': str(self.ort.PLZ), 'Schluessel': self.SCHLUESSEL}
+        self.assertEqual(self.senden('oel', daten).status_code, 200)
+        self.beenden()
+        self.assertEqual(self.senden('oel', daten).status_code, 200)
+        self.assertEqual(self.senden('oel', {**daten, 'Schluessel': ""}).status_code, 403)
+        self.assertEqual(self.senden('oel', {'Name': "Nord"}).status_code, 403)
+        self.assertEqual(Einsatzstellen.objects.count(), 1)
+
+    def test_seite_nennt_ihren_stand_beim_laden(self):
+        """Daran erkennt auch eine Anzeige ohne Anmeldung das Einsatzende."""
+        for seite in ('einsatz', 'oel'):
+            self.assertNotContains(Client().get(self.url(seite)), "data-beendet")
+        self.beenden()
+        for seite in ('einsatz', 'oel'):
+            self.assertContains(Client().get(self.url(seite)), "data-beendet")
+
+
+class VierteDurchsichtTests(Basis):
+    """Fehler aus der vierten Durchsicht vom 23.12.2026."""
+
+    def staerken(self):
+        return self.client.get(self.url('einsatzState')).json()['staerken']
+
+    def staerke(self, view, name, staerke, agt="0", **weitere):
+        return self.senden(view, {'Name': name, 'Besatzung': staerke, 'Atemschutz': agt, **weitere})
+
+    def test_korrektur_der_staerke_wird_nicht_ueberschrieben(self):
+        ZugExtra.objects.create(Name="Zug 1", Zugfuehrer=0, Gruppenfuehrer=1, Mannschaft=5, Atemschutz=4,
+                                Einsatz=self.einsatz)
+        for view, eingabe, name in (('neuesFahrzeug', "MST 1/44", "MST 1/44"), ('neuerZug', "zug 1", "Zug 1 (extern)")):
+            with self.subTest(view):
+                alt = json.dumps({name: "0/1/5/4"})
+                self.assertEqual(self.staerke(view, eingabe, "0/1/8", "4", Vorher=alt).json()['stand'], {name: "0/1/8/4"})
+                self.assertEqual(self.staerke(view, eingabe, "0/1/6", "2", Vorher=json.dumps({name: "0/1/8/4"})).status_code, 200)
+                # Die Wiederholung der ersten Eingabe
+                antwort = self.staerke(view, eingabe, "0/1/8", "4", Vorher=alt)
+                self.assertEqual(antwort.status_code, 400)
+                self.assertIn(f"Für „{name}“ wurde inzwischen 0/1/6 (2 AGT) eingetragen", antwort.json()['error'])
+                # Mit dem gemeldeten Stand ist es Absicht
+                self.assertEqual(self.staerke(view, eingabe, "0/1/8", "4", **antwort.json()['vorher']).status_code, 200)
+                self.assertEqual(self.staerke(view, eingabe, "0/1/8", "4", Vorher=alt).status_code, 200)
+        self.assertEqual(self.staerke('neuesFahrzeug', "MST 1/44", "0/1/1", Vorher="[1]").status_code, 400)
+        # Noch nicht eingetragen: es gibt nichts zu ueberschreiben
+        self.assertEqual(self.staerke('neuerZug', "DLRG", "0/1/1", Vorher="{}").status_code, 200)
+
+    def test_gleich_aussehende_einheiten_zaehlen_einmal(self):
+        ZugExtra.objects.all().delete()
+        for alt, neu in (("DRK  Ost", "DRK Ost"), ("Zug 1", "Zug 1(extern)"), ("THW (extern)", "THW(extern)"),
+                         ("Lo\u0308schzug", "L\u00f6schzug")):
+            ZugExtra.objects.create(Name=alt, Zugfuehrer=0, Gruppenfuehrer=0, Mannschaft=6, Atemschutz=0, Einsatz=self.einsatz)
+            self.assertEqual(self.staerke('neuerZug', neu, "0/0/5").status_code, 200)
+        self.assertEqual(ZugExtra.objects.count(), 4)
+        self.assertEqual(self.staerken()['Gesamt']['mannschaft'], 5 + 4 * 5)
+
+    def test_altbestand_mit_abweichender_schreibweise(self):
+        ZugExtra.objects.all().delete()
+        for name in ("zug 1", "zug 1 (extern)"):
+            ZugExtra.objects.create(Name=name, Zugfuehrer=0, Gruppenfuehrer=0, Mannschaft=8, Atemschutz=0, Einsatz=self.einsatz)
+        self.staerke('neuerZug', "Zug 1", "0/0/5")
+        self.assertEqual(self.staerken()['Gesamt']['mannschaft'], 5 + 5)
+
+    def test_zurueckgenommene_aenderung_einer_person(self):
+        def aendern(notizen, vorher="", **weitere):
+            return self.senden('neuePerson', {'Person': person.pk, 'Rolle': "Zeugin", 'VorherRolle': "Zeugin",
+                                              'Notizen': notizen, 'Vorher': vorher, **weitere}).status_code
+
+        def notizen():
+            return Person.objects.get(pk=person.pk).Notizen
+        person = Person.objects.create(Einsatz=self.einsatz, Nachname="Kern", Vorname="Ida", Rolle="Zeugin")
+        # Gespeichert, Antwort verloren, danach zurueckgenommen
+        self.assertEqual(aendern("Tel 0170-1"), 200)
+        self.assertEqual((aendern("", Unklar="Tel 0170-1"), notizen()), (200, ""))
+        # Mehrere verlorene Antworten, die letzte Eingabe gewinnt
+        aendern("Tel 1")
+        self.assertEqual((aendern("Tel 3", Unklar=["Tel 1", "Tel 2"]), notizen()), (200, "Tel 3"))
+        # Etwas Fremdes bleibt: unveraendert eingereicht wird es nicht angefasst, sonst gemeldet
+        self.assertEqual((aendern("", Unklar="Tel 1"), notizen()), (200, "Tel 3"))
+        self.assertEqual((aendern("Tel 4", Unklar="Tel 1"), notizen()), (400, "Tel 3"))
+        # Nicht angekommen und zurueckgenommen
+        self.assertEqual((aendern("Tel 3", vorher="Tel 3", Unklar="Tel 9"), notizen()), (200, "Tel 3"))
+
+    def test_wiederholung_nach_dem_ende_ist_kein_fehler(self):
+        stelle = Einsatzstellen.objects.create(Einsatz=self.einsatz, Ort=self.ort, Name="Keller")
+        nord = Einheiten.objects.create(Einsatz=self.einsatz, Name="Nord")
+        aufgabe = Aufgabe.objects.create(Einsatz=self.einsatz, Autor=self.user, Text="Pumpe holen")
+        person = {'Nachname': "Kern", 'Vorname': "Ida", 'Rolle': "Zeugin"}
+        eingaben = (('neuesFahrzeug', {'Name': "MST 1/44", 'Besatzung': "0/1/8", 'Atemschutz': "4"}, ()),
+                    ('neuerZug', {'Name': "THW", 'Besatzung': "0/1/8", 'Atemschutz': "4"}, ()),
+                    ('neuePerson', person, ()),
+                    ('neuePerson', {'Person': self.person.pk, 'Rolle': "Zeuge", 'Notizen': "x"}, ()),
+                    ('aufgabe', {'Text': "Pumpe ist da", 'Vorher': "Pumpe holen"}, (self.einsatz.pk, aufgabe.pk)),
+                    ('aufgabe', {'Erledigt': "1"}, (self.einsatz.pk, aufgabe.pk)),
+                    ('oel', {'Einsatzstelle': stelle.pk, 'Einheit': nord.pk}, ()),
+                    ('oel', {'Einsatzstelle': stelle.pk, 'DONE': "1"}, ()),
+                    ('oel', {'Name': "Nord"}, ()))
+        for view, daten, args in eingaben:
+            self.assertEqual(self.senden(view, daten, *args).status_code, 200, view)
+        self.beenden()
+        version = EinsatzRevision.get_version(self.einsatz.pk)
+        for view, daten, args in eingaben:
+            self.assertEqual(self.senden(view, daten, *args).status_code, 200, view)
+        self.assertEqual(EinsatzRevision.get_version(self.einsatz.pk), version)
+        # Etwas anderes ist weiterhin gesperrt
+        for view, daten, args in (('neuesFahrzeug', {**eingaben[0][1], 'Besatzung': "0/1/7"}, ()),
+                                  ('neuerZug', {**eingaben[1][1], 'Name': "DRK"}, ()),
+                                  ('neuePerson', {**person, 'Rolle': "Fahrerin"}, ()),
+                                  ('neuePerson', {**eingaben[3][1], 'Rolle': "Fahrer"}, ()),
+                                  ('aufgabe', {'Text': "y", 'Vorher': "Pumpe ist da"}, (self.einsatz.pk, aufgabe.pk)),
+                                  ('aufgabe', {'Erledigt': "0"}, (self.einsatz.pk, aufgabe.pk)),
+                                  ('oel', {'Name': "Ost"}, ())):
+            self.assertEqual(self.senden(view, daten, *args).status_code, 403, view)
+
+    def test_konflikt_bei_ungueltigem_altwert(self):
+        self.senden('einsatznummer', {'extENr': "17"})
+        antwort = self.senden('einsatznummer', {'extENr': "18", 'Vorher': "-5"})
+        self.assertEqual((antwort.status_code, antwort.json().get('aktuell')), (400, "17"))
+
+    def test_pdf_nennt_den_zusatz_einmal(self):
+        ZugExtra.objects.create(Name="Zug 1 (extern)", Zugfuehrer=0, Gruppenfuehrer=0, Mannschaft=2, Atemschutz=0,
+                                Einsatz=self.einsatz)
+        with mock.patch('doku.pdf._fahrzeugzeile', side_effect=pdf._fahrzeugzeile) as zeile:
+            self.client.get(self.url('einsatzPDFExport'))
+        texte = [aufruf.args[0] for aufruf in zeile.call_args_list]
+        self.assertTrue(any("<b>Zug 1 (extern)</b>" in text for text in texte), texte)
+
+    def test_einstellungen_sind_im_admin_nicht_loeschbar(self):
+        Einstellungen.load()
+        Einstellungen.objects.update(LesenOhneAnmeldung=False)
+        admin = Client()
+        admin.force_login(get_user_model().objects.create_superuser("chef", password="geheim"))
+        admin.post('/admin/doku/einstellungen/', {'action': "delete_selected", '_selected_action': "1", 'post': "yes"})
+        self.assertFalse(Einstellungen.objects.get().LesenOhneAnmeldung)
+        # Neu anlegen wuerde den Datensatz mit den Voreinstellungen ersetzen
+        self.assertEqual(admin.get('/admin/doku/einstellungen/add/').status_code, 403)
+        self.assertEqual(admin.get('/admin/doku/einstellungen/1/change/').status_code, 200)
+
+
 class UmgebungTests(SimpleTestCase):
     def test_origin_ohne_schema_verhindert_den_start_nicht(self):
         with mock.patch.dict(os.environ, {'X': "elw.example.de, https://a.de,ftp://b.de"}), \
                 mock.patch('sys.stderr') as ausgabe:
             self.assertEqual(env._origins('X'), ["https://elw.example.de", "https://a.de"])
         self.assertIn("WARNUNG", str(ausgabe.write.call_args_list))
+
+    def test_origin_wird_auf_schema_und_host_gekuerzt(self):
+        werte = "https://a.de/, HTTPS://ELW.example.de/start?x=1, https://b.de:443, http://c.de:8080/, https://, https://[x"
+        with mock.patch.dict(os.environ, {'X': werte}), mock.patch('sys.stderr') as ausgabe:
+            self.assertEqual(env._origins('X'),
+                             ["https://a.de", "https://elw.example.de", "https://b.de", "http://c.de:8080"])
+        self.assertEqual(str(ausgabe.write.call_args_list).count("WARNUNG"), 2)
 
 
 @skipUnless(connection.vendor == 'postgresql', "Echte Parallelitaet braucht PostgreSQL")
@@ -732,6 +966,21 @@ class ParallelTests(EinsatzTestMixin, TransactionTestCase):
         # Jede als gespeichert gemeldete Meldung ist da, keine liegt nach dem Ende
         self.assertEqual(Meldung.objects.count(), status.count(200) - 1)
         self.assertFalse(Meldung.objects.filter(Erstellt__gt=self.einsatz.Ende).exists())
+
+    def test_sperre_blockiert_keine_fremdschluesselpruefung(self):
+        """Sonst Deadlock mit dem Loeschen mehrerer Zuege im Adminbereich."""
+        with transaction.atomic():
+            # So sperrt PostgreSQL den Einsatz, wenn ein Datensatz auf ihn verweist
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT 1 FROM doku_einsatz WHERE "Nummer" = %s FOR KEY SHARE', [self.einsatz.pk])
+            ergebnis = []
+            anfrage = threading.Thread(
+                target=lambda: ergebnis.extend(self.gleichzeitig(('neueMeldung', {'Inhalt': "x"}))), daemon=True)
+            anfrage.start()
+            anfrage.join(5)
+            fertig = list(ergebnis)
+        anfrage.join()
+        self.assertEqual(fertig, [200])
 
     def test_aufgabe_von_zwei_geraeten(self):
         aufgabe = Aufgabe.objects.create(Einsatz=self.einsatz, Autor=self.user, Text="alt")

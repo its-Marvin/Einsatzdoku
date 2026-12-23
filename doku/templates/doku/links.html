@@ -53,7 +53,7 @@
 		{% endif %}
 		</dl>
 		{% if bearbeitbar %}
-		<form name="einsatzende" class="js-live-form" action="{% url 'doku:einsatzende' einsatz.Nummer %}" method="post" autocomplete="off"
+		<form name="einsatzende" class="js-live-form" data-ziel="" action="{% url 'doku:einsatzende' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob der Einsatz beendet wurde. Erneutes Absenden ist unschädlich.">
 			{% csrf_token %}
 			<!-- Warnung bei offenen Einsatzstellen, wird live gesetzt (einsatz-live.js) -->
@@ -70,12 +70,13 @@
 	<details class="Abschnitt nur-mit-liste" open>
 		<summary><h2>Beteiligte Personen</h2></summary>
 		{% if bearbeitbar %}
-		<form id="neue_Person" name="neue_Person" class="js-live-form" action="{% url 'doku:neuePerson' einsatz.Nummer %}" method="post" autocomplete="off"
+		<form id="neue_Person" name="neue_Person" class="js-live-form" data-titel="Person" data-ziel="Person Nachname Vorname" action="{% url 'doku:neuePerson' einsatz.Nummer %}" method="post" autocomplete="off"
 			  data-unklar="Es ist unklar, ob die Person gespeichert wurde. Erneutes Absenden ist unschädlich, sie wird nicht doppelt angelegt.">
 			{% csrf_token %}
 			<!-- Nur gesetzt, wenn eine vorhandene Person geändert wird (einsatz-live.js) -->
 			<input type="hidden" name="Person" value="">
 			<input type="hidden" name="Vorher" value="">
+			<input type="hidden" name="VorherRolle" value="">
 			<input name="Nachname" data-erstes-feld aria-label="Nachname" placeholder="Nachname" maxlength="50" required>
 			<input name="Vorname" aria-label="Vorname" placeholder="Vorname" maxlength="50" required>
 			<input name="Rolle" aria-label="Rolle" placeholder="Rolle" maxlength="50" required>

@@ -96,11 +96,14 @@ Consequences:
 - Save with `_speichern(obj)`, not `obj.save()`, so length and range rules are checked. Use `update_fields` when changing single fields of an Einsatz.
 - Report bad input with `raise Eingabefehler("German text for the user")`.
 - Look up child objects through their Einsatz (`_objekt_im_einsatz`), never by primary key alone.
-- When a user edits an existing value, the browser sends the value it started from as `Vorher`. If the stored value is different by now, reject the write and name the current value. Never overwrite silently.
+- When a user edits an existing value, the browser sends the value it started from as `Vorher`. If the stored value is different by now, reject the write and name the current value. Never overwrite silently. For a Stärke, `Vorher` is JSON with the displayed values by name, and a repeated send keeps the `Vorher` of the first attempt.
+- Check for the end of the Einsatz only when there is something to write. Repeating an entry that is already stored is a success.
+- Compare stored values trimmed: version 1.1 stored spaces at the edges. Names of external units also with single spaces (`_einheitlich`).
+- An external unit is identified by the name on screen (`_externer_name`), e.g. "Zug 1 (extern)".
 - Never read an empty number as 0. An empty AGT field is an error.
 - The browser sends the user it was loaded for as `X-Benutzer`. `schreibzugriff` answers 409 if somebody else is logged in now.
 - Writes answer JSON when the request has `X-Requested-With: fetch`, otherwise with a redirect.
-- `Schluessel` is a UUID made by the browser. The same key with other content is an error, never a success. It makes retrying a Meldung or a new Einsatzstelle safe, also for a new Aufgabe. A new Einsatz and ÖEL notes do not have one yet.
+- `Schluessel` is a UUID made by the browser. The same key with other content is an error, never a success (exception: an Aufgabe, its text may have been edited since). It makes retrying a Meldung or a new Einsatzstelle safe, also for a new Aufgabe. The browser keeps one key per content until a save is confirmed. Check the key before checking for the end of the Einsatz. A new Einsatz and ÖEL notes do not have one yet.
 
 ## Rules for the frontend
 
@@ -108,8 +111,12 @@ Consequences:
 - Never use `innerHTML` with data. Create elements and set `textContent`.
 - Store raw text and escape on output only.
 - Use plain `{% static %}`; file names are hashed in production, including ES module imports.
-- A reply can arrive seconds later or never. After every `await senden(...)`, the user may have typed on, moved the focus or ticked something: check the current state, do not assume the old one.
+- A reply can arrive seconds later or never. After every `await senden(...)`, the user may have typed on, moved the focus or ticked something: check the current state, do not assume the old one. The loaded state can already be newer than the reply.
+- One request per form at a time, the rest waits in a queue (`formulare.js`). An entry whose form already holds the next one moves into its own message (`Ausgelagert`) until it is confirmed or discarded. `data-ziel` names the fields that identify an entry (e.g. the vehicle): with the same target, newer input is a correction, not a second entry. `data-titel` is its name in messages.
+- Never show "Live" before an answer to a request that was started after the page became visible again.
 - Forms with class `js-live-form` or `js-eingabe` and fields with `data-live-field` are covered by the warning about unsaved input (`hatUngesendetes`). Give new inputs one of these.
+- Do not infer the state of the Einsatz from forms being on the page; anonymous displays have none. `data-beendet` on `body` is the state at page load.
+- A button in a message can be clicked much later. Check again on click, or close the message when it no longer applies.
 - Every input needs a label or `aria-label`, and a `maxlength` that matches the model.
 - `crypto.randomUUID()` is not available over plain HTTP, which many installations use.
 

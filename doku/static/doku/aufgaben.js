@@ -4,7 +4,7 @@
  */
 import {senden} from './api.js';
 import {hoeheAnpassen} from './basis.js';
-import {erfolgMelden, fehlerMelden} from './formulare.js';
+import {endeHinweisPruefen, erfolgMelden, fehlerMelden} from './formulare.js';
 import {schliesse} from './toast.js';
 import {getState, refresh} from './state-store.js';
 
@@ -33,6 +33,8 @@ class Eintrag {
         this.aufgabe = aufgabe;
         this.adresse = liste.dataset.url.replace(/0$/, aufgabe.pk);
         this.kennung = 'aufgabe-' + aufgabe.pk;
+        // Mit dieser Version hat das eigene Gerät zuletzt gespeichert
+        this.version = 0;
 
         this.li = neu('li', 'Aufgabe');
         this.haken = document.createElement('input');
@@ -87,6 +89,7 @@ class Eintrag {
         const ergebnis = await senden(this.adresse, [['Erledigt', this.haken.checked ? '1' : '0']]);
         this.sendet = false;
         if (ergebnis.status === 'ok') {
+            this.version = ergebnis.daten.version;
             erfolgMelden(this.kennung);
             // Inzwischen kann ein anderes Gerät den Haken wieder geändert haben
             if (getState().version >= ergebnis.daten.version) {
@@ -95,7 +98,9 @@ class Eintrag {
         } else {
             // Zurück auf den zuletzt bekannten Stand, der Haken wäre sonst eine Behauptung
             this.haken.checked = Boolean(this.aufgabe.Erledigt);
-            fehlerMelden(ergebnis, this.kennung);
+            fehlerMelden(ergebnis.status === 'abgelehnt'
+                ? {...ergebnis, text: 'Der Haken bei „' + this.aufgabe.Text + '“ wurde nicht gespeichert. ' + ergebnis.text}
+                : ergebnis, this.kennung);
         }
         refresh();
     }
@@ -148,6 +153,7 @@ class Eintrag {
         this.form = null;
         this.li.classList.remove('bearbeitet');
         schliesse(this.kennung);
+        endeHinweisPruefen();
         if (hatteFokus) {
             // Nicht der Knopf "Ändern": ein gehaltenes Enter würde ihn auslösen
             this.haken.focus();
@@ -166,8 +172,14 @@ class Eintrag {
         this.feld.readOnly = false;
         this.sichern.disabled = false;
         if (ergebnis.status === 'ok') {
-            this.text.textContent = this.feld.value.trim();
+            // Gilt ab sofort als Ausgangstext, nicht erst mit dem nächsten Abgleich.
+            // Kam die Antwort spät, ist der geladene Stand schon neuer
+            this.version = ergebnis.daten.version;
+            if (getState().version < ergebnis.daten.version) {
+                this.aufgabe = {...this.aufgabe, Text: this.feld.value.trim()};
+            }
             this.schliessen();
+            this.zeigen(this.aufgabe);
             erfolgMelden(this.kennung);
         } else {
             fehlerMelden(ergebnis, this.kennung);
@@ -217,7 +229,10 @@ export function renderAufgaben(state) {
         if (!eintraege.has(aufgabe.pk)) {
             eintraege.set(aufgabe.pk, new Eintrag(aufgabe));
         }
-        eintraege.get(aufgabe.pk).zeigen(aufgabe);
+        // Ein Stand von vor der eigenen Änderung ist überholt
+        if (state.version >= eintraege.get(aufgabe.pk).version) {
+            eintraege.get(aufgabe.pk).zeigen(aufgabe);
+        }
     });
     anordnen(sortiert(state.aufgaben).map(aufgabe => eintraege.get(aufgabe.pk).li));
     document.getElementById('Aufgaben-leer').hidden = state.aufgaben.length > 0;
