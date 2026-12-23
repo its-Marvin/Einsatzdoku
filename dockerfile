@@ -1,28 +1,34 @@
-FROM ubuntu:latest
-LABEL org.opencontainers.image.authors="marvin@todtenhofer.de"
-LABEL org.opencontainers.image.description="Einsatzdoku - A documentation tool for emergency services"
-LABEL org.opencontainers.image.licenses="MIT"
-LABEL name="Einsatzdoku"
-LABEL version="1.0.2"
-# Update and install required software and add user
-RUN apt update \
-&& apt upgrade -y \
-&& apt install -y python3 python3-pip python3-venv \
-&& rm -rf /var/lib/apt/lists/* \
-&& adduser doku \
-&& usermod -a -G www-data doku \
-&& mkdir /app
+FROM python:3.14-slim
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="Einsatzdoku" \
+      org.opencontainers.image.authors="marvin@todtenhofer.de" \
+      org.opencontainers.image.description="Einsatzdoku - A documentation tool for emergency services" \
+      org.opencontainers.image.source="https://github.com/its-Marvin/Einsatzdoku" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
 
-# Add app
+# DejaVu: Schrift fuer den PDF-Export (Namen mit Zeichen ausserhalb von Latin-1)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends fonts-dejavu-core \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --create-home doku \
+ && install -d -o doku -g doku /data
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DB_PATH=/data/db.sqlite3
+
 WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Der Code gehoert root und ist fuer den Dienst-Benutzer nur lesbar
 COPY . .
-RUN chown -R doku:www-data /app \
-&& python3 -m venv venv \
-&& . venv/bin/activate \
-&& pip install --no-cache-dir -r requirements.txt \
-&& chmod +x /app/entrypoint.sh
-ENV PATH="/app/venv/bin:${PATH}"
-EXPOSE 8000
+RUN chmod +x entrypoint.sh \
+ && DJANGO_SECRET=nur-fuer-den-build python manage.py collectstatic --noinput
+
 USER doku
-ENTRYPOINT [ "/app/entrypoint.sh" ]
-#CMD ["daphne", "einsatzdoku.asgi:application", "-b", "0.0.0.0"]
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+ENTRYPOINT ["/app/entrypoint.sh"]

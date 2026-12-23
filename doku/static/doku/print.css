@@ -1,84 +1,34 @@
-html {
-	margin: 0px;
-	padding: 0px;
-	background-color: #fff;
-	color: #000;
-	font-family: "Lucida Sans", sans-serif;
-	font-size: 110%;
+/* Druckansicht: weißes Papier, nur Inhalte, Meldungen als Tabelle */
+:root, :root[data-modus] {
+	color-scheme: light;
+	--main-bg-color: #fff;
+	--sec-bg-color: #fff;
+	--text-color: #000;
+	--highlight-text-color: #000;
+	--hinweis-color: #000;
 }
+body, .content { display: block; height: auto; }
+body { font-size: 10pt; }
+.topmenu, .Sprunglink, .do-not-print, form, button { display: none !important; }
+.Modul { overflow: visible; padding: 0; border: none; font-size: 100%; }
+.Abschnitt, .Titelzeile { margin-bottom: 12pt; }
+.Abschnitt > summary::after { content: none !important; }
+/* Eingeklappte Abschnitte und Einsatzstellen vollständig drucken */
+details::details-content { content-visibility: visible; display: block; height: auto; }
+/* Leere Listen brauchen auf Papier keine Überschrift */
+.nur-mit-liste:not(:has(li)) { display: none; }
+h2 { font-size: 14pt; }
 
-div.topmenu {
-	display: none;
-}
+li { padding: 3pt 0; background: none !important; color: #000; border-bottom: 1px solid #999; break-inside: avoid; }
+.Mitteltitel { font-size: 14pt; text-align: left; }
+.Meldung { grid-template-columns: 32mm 1fr 20mm 35mm; }
+.Meldung-autor { grid-column: auto; font-size: 100%; }
+.Aufgabe.bearbeitet > :not(form):not(button) { display: revert; }
+.Aufgabe > input { width: 11pt; height: 11pt; }
+.SummePersonal, .SummePersonal.Gesamt { justify-content: flex-start; }
 
-div.Modul {
-	width: 100%;
-}
-
-form {
-	display: none;
-}
-
-.minimize-button {
-	display: none;
-}
-
-.print {
-	font-size:80%;
-	list-style-type: none;
-	color: #333;
-}
-table {
-	width: 100%;
-}
-td {
-    border-bottom: 1px solid #000;
-    margin: 0;
-    padding: 0;
-    padding-bottom: 0.5em;
-    padding-top: 0.5em;
-}
-.spalte1 {
-	width: 60%;
-}
-.spalte2 {
-	width: 5%;
-	text-align: center;
-}
-.spalte3 {
-	width: 30%;
-	text-align: center;
-}
-.spalte4 {
-	width: 5%;
-	text-align: center;
-}
-
-.do-not-print {
-	display: none;
-}
-
-input {
-    border: none;
-    font-size: 100%;
-}
-
-a {
-    text-decoration: none;
-    color: black;
-}
-
-.Archivkarte {
-    width: 100%;
-}
-.ArchivText {
-    margin-bottom: 10px;
-}
-
-.message-text {
-    margin: 0;
-    margin-left: 60px;
-    padding: 5px;
-    padding-top: 0;
-    height: auto;
-}
+/* Grunddaten: Eingabefelder wie Text */
+.Grunddaten { display: grid; grid-template-columns: 40mm 1fr; }
+.Grunddaten dd, .Grunddaten dd:has(input) .Ortzeile { padding-left: 0; }
+input { min-height: 0; margin: 0; padding: 0; border: none; background: none; color: #000; }
+.Feldhinweis { display: none; }

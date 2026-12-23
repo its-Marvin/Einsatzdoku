@@ -1,0 +1,9 @@
+{% extends "doku/base_generic.html" %}
+{% block title %}Nicht gefunden{% endblock %}
+{% block content %}
+<div class="Modul Login">
+	<h2>Nicht gefunden</h2>
+	<p>Diese Seite oder dieser Einsatz ist nicht vorhanden.</p>
+	<p><a class="Knopf" href="{% url 'doku:index' %}">Zur Einsatzübersicht</a></p>
+</div>
+{% endblock %}

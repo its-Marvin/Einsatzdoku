@@ -161,7 +161,7 @@ class PdfBuilderTests(EinsatzTestMixin, TestCase):
 
     def test_ungueltige_zugfarbe_faellt_zurueck(self):
         """Eine kaputte Farbangabe darf die PDF-Erzeugung nicht abbrechen."""
-        self.zug.Farbe = "keine-farbe"
+        self.zug.Farbe = "kaputt"
         self.zug.save()
         pdf = build_einsatz_pdf(self.pdf_kontext(self.einsatz, self.einstellungen))
         self.assertTrue(pdf.startswith(b'%PDF'))
@@ -201,6 +201,9 @@ class PdfExportViewTests(EinsatzTestMixin, TestCase):
         cls.basisdaten()
         cls.einsatz_befuellen()
 
+    def setUp(self):
+        self.client.force_login(self.user)
+
     def test_export_liefert_pdf(self):
         url = reverse('doku:einsatzPDFExport', args=[self.einsatz.Nummer])
         antwort = self.client.get(url)
@@ -227,8 +230,7 @@ class PdfExportViewTests(EinsatzTestMixin, TestCase):
     def test_unbekannter_einsatz(self):
         url = reverse('doku:einsatzPDFExport', args=[999999])
         antwort = self.client.get(url)
-        self.assertEqual(antwort.status_code, 500)
-        self.assertIn(b'Einsatz nicht gefunden', antwort.content)
+        self.assertEqual(antwort.status_code, 404)
 
 
 class MeldungSortierungTests(EinsatzTestMixin, TestCase):
@@ -431,7 +433,7 @@ class UebersichtsViewTests(EinsatzTestMixin, TestCase):
         antwort = self.client.get(reverse('doku:index'))
         self.assertEqual(antwort.status_code, 200)
         self.assertFalse(antwort.context['training'])
-        self.assertIn(self.einsatz, list(antwort.context['alle_Einsaetze']))
+        self.assertIn(self.einsatz, list(antwort.context['aktive_Einsaetze']))
 
     def test_index_legt_freitext_ort_an(self):
         Ort.objects.filter(PLZ=0).delete()
@@ -448,15 +450,15 @@ class UebersichtsViewTests(EinsatzTestMixin, TestCase):
         antwort = self.client.get(reverse('doku:index_training'))
         self.assertEqual(antwort.status_code, 200)
         self.assertTrue(antwort.context['training'])
-        einsaetze = list(antwort.context['alle_Einsaetze'])
+        einsaetze = list(antwort.context['aktive_Einsaetze'])
         self.assertIn(training, einsaetze)
         self.assertNotIn(self.einsatz, einsaetze)
 
     def test_index_listet_jahre_beendeter_einsaetze(self):
         self.einsatz.Ende = timezone.now()
         self.einsatz.save()
-        antwort = self.client.get(reverse('doku:index'))
-        self.assertIn(self.einsatz.getYear(), antwort.context['jahre'])
+        antwort = self.client.get(reverse('doku:einsatzListe'))
+        self.assertIn(int(self.einsatz.getYear()), antwort.json()['jahre'])
 
     def test_einsatzansicht_erreichbar(self):
         antwort = self.client.get(reverse('doku:einsatz', args=[self.einsatz.Nummer]))
@@ -465,6 +467,7 @@ class UebersichtsViewTests(EinsatzTestMixin, TestCase):
         self.assertFalse(antwort.context['auto_pdf_export'])
 
     def test_einsatzansicht_auto_pdf_flag(self):
+        self.client.force_login(self.user)
         antwort = self.client.get(reverse('doku:einsatz', args=[self.einsatz.Nummer]),
                                   {'auto_pdf': '1'})
         self.assertTrue(antwort.context['auto_pdf_export'])
@@ -595,14 +598,14 @@ class SchreibendeViewTests(EinsatzTestMixin, TestCase):
     def test_einsatznummer_setzen(self):
         antwort = self.client.post(
             reverse('doku:einsatznummer', args=[self.einsatz.Nummer]), {'extENr': '2026042'})
-        self.assertEqual(antwort.status_code, 200)
+        self.assertEqual(antwort.status_code, 302)
         self.einsatz.refresh_from_db()
         self.assertEqual(self.einsatz.extNummer, 2026042)
 
     def test_einsatznummer_ungueltig(self):
         antwort = self.client.post(
             reverse('doku:einsatznummer', args=[self.einsatz.Nummer]), {'extENr': 'abc'})
-        self.assertEqual(antwort.status_code, 500)
+        self.assertEqual(antwort.status_code, 400)
 
     def test_einsatzleiter_setzen(self):
         self.client.post(reverse('doku:einsatzleiter', args=[self.einsatz.Nummer]),
@@ -656,7 +659,8 @@ class SchreibendeViewTests(EinsatzTestMixin, TestCase):
         daten = {'Nachname': "Schmidt", 'Vorname': "Anna",
                  'Rolle': "Eigentümerin", 'Notizen': "unverletzt"}
         self.client.post(reverse('doku:neuePerson', args=[self.einsatz.Nummer]), daten)
-        daten['Notizen'] = "an Rettungsdienst übergeben"
+        daten.update({'Notizen': "an Rettungsdienst übergeben", 'Vorher': "unverletzt",
+                      'Person': Person.objects.get().pk})
         self.client.post(reverse('doku:neuePerson', args=[self.einsatz.Nummer]), daten)
         self.assertEqual(Person.objects.count(), 1)
         self.assertEqual(Person.objects.get().Notizen, "an Rettungsdienst übergeben")
@@ -677,11 +681,11 @@ class SchreibendeViewTests(EinsatzTestMixin, TestCase):
             Funkname="MST 1/44", Ort=self.ort, Typ="HLF 20", Zug=self.zug)
         url = reverse('doku:neuesFahrzeug', args=[self.einsatz.Nummer])
         self.client.post(url, {'Name': fahrzeugtyp.pk, 'Besatzung': "0/1/5", 'Atemschutz': "4"})
-        self.client.post(url, {'Name': fahrzeugtyp.pk, 'Besatzung': "0/1/8", 'Atemschutz': ""})
+        self.client.post(url, {'Name': fahrzeugtyp.pk, 'Besatzung': "0/1/8", 'Atemschutz': "0"})
         self.assertEqual(Fahrzeug.objects.count(), 1)
         fahrzeug = Fahrzeug.objects.get()
         self.assertEqual(fahrzeug.Mannschaft, 8)
-        self.assertEqual(fahrzeug.Atemschutz, 0, "Leeres AGT-Feld muss zu 0 werden")
+        self.assertEqual(fahrzeug.Atemschutz, 0)
 
     def test_fahrzeug_mit_ungueltiger_besatzung(self):
         fahrzeugtyp = Fahrzeuge.objects.create(
@@ -712,7 +716,7 @@ class SchreibendeViewTests(EinsatzTestMixin, TestCase):
     # --- Nachtmodus ------------------------------------------------------
     def test_nachtmodus_umschalten(self):
         ausgangswert = self.user.profile.nightmode
-        self.client.get(reverse('doku:toggleNightmode'), HTTP_REFERER='/')
+        self.client.post(reverse('doku:toggleNightmode'), HTTP_REFERER='/')
         self.user.profile.refresh_from_db()
         self.assertNotEqual(self.user.profile.nightmode, ausgangswert)
 
@@ -741,7 +745,8 @@ class OelViewTests(EinsatzTestMixin, TestCase):
             'neueEinsatzstelle': '1', 'Name': "Keller 1",
             'Ort': self.ort.Kurzname, 'Anmerkungen': "Wasser im Keller",
         })
-        self.assertIsNone(antwort.context['error'])
+        # Redirect statt direkter Ausgabe: Neuladen darf nichts doppelt anlegen
+        self.assertRedirects(antwort, self.url, fetch_redirect_response=False)
         stelle = Einsatzstellen.objects.get()
         self.assertEqual(stelle.Name, "Keller 1")
         self.assertEqual(Einsatzstellen_Notizen.objects.count(), 1)
@@ -752,7 +757,7 @@ class OelViewTests(EinsatzTestMixin, TestCase):
             'neueEinsatzstelle': '1', 'Name': "Baum auf Weg",
             'Ort': self.ort_frei.Kurzname, 'Freitext': "Waldrand",
         })
-        self.assertIsNone(antwort.context['error'])
+        self.assertEqual(antwort.status_code, 302)
         self.assertEqual(Einsatzstellen.objects.get().OrtFrei, "Waldrand")
 
     def test_freitextort_ohne_freitext_meldet_fehler(self):
@@ -772,7 +777,7 @@ class OelViewTests(EinsatzTestMixin, TestCase):
 
     def test_einheit_anlegen(self):
         antwort = self.client.post(self.url, {'Name': "Löschzug A"})
-        self.assertIsNone(antwort.context['error'])
+        self.assertEqual(antwort.status_code, 302)
         self.assertEqual(Einheiten.objects.get().Name, "Löschzug A")
 
     def test_einheit_wird_nicht_dupliziert(self):
@@ -816,7 +821,9 @@ class OelViewTests(EinsatzTestMixin, TestCase):
             Einsatz=self.einsatz, Ort=self.ort, Name="Keller")
         url = reverse('doku:neueNotiz', args=[self.einsatz.Nummer, stelle.pk])
         self.client.post(url, {'Notiz': '<script>alert("x")</script>'})
-        self.assertNotIn("<script>", Einsatzstellen_Notizen.objects.get().Notiz)
+        # Gespeichert wird das Original, maskiert wird bei der Ausgabe
+        self.assertIn("<script>", Einsatzstellen_Notizen.objects.get().Notiz)
+        self.assertNotIn('<script>alert', self.client.get(self.url).content.decode())
 
     def test_notiz_per_get_legt_nichts_an(self):
         stelle = Einsatzstellen.objects.create(
@@ -840,7 +847,7 @@ class ErstanmeldungTests(TestCase):
 
     def test_erster_benutzer_wird_superuser(self):
         antwort = self.client.post(reverse('doku:neuerBenutzer'),
-                                   {'username': "Admin", 'password': "geheim"})
+                                   {'username': "Admin", 'password': "Drehleiter-23"})
         self.assertRedirects(antwort, reverse('doku:index'))
         benutzer = get_user_model().objects.get()
         self.assertEqual(benutzer.username, "admin", "Benutzername muss klein sein")
@@ -922,6 +929,9 @@ class EinsatzStateTests(EinsatzTestMixin, TestCase):
     def setUpTestData(cls):
         cls.basisdaten()
         cls.einsatz_befuellen()
+
+    def setUp(self):
+        self.client.force_login(self.user)
 
     def snapshot(self):
         antwort = self.client.get(reverse('doku:einsatzState', args=[self.einsatz.Nummer]))

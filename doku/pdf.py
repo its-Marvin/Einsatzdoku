@@ -6,6 +6,8 @@ benoetigt, wodurch das Container-Image deutlich schlanker bleibt.
 """
 
 import io
+import re
+from pathlib import Path
 
 from django.utils import timezone
 from django.utils.html import escape
@@ -14,6 +16,8 @@ from reportlab.lib.enums import TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     KeepTogether,
     PageBreak,
@@ -23,6 +27,8 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
+
+from .models import zeitzusatz
 
 # --- Farben (entsprechen dem bisherigen HTML/CSS-Layout) ---------------------
 FARBE_TEXT = colors.HexColor("#333333")
@@ -51,34 +57,101 @@ RAND_UNTEN = 2 * cm
 INHALTSBREITE = SEITE[0] - RAND_LINKS - RAND_RECHTS
 
 
+# DejaVu deckt anders als die PDF-Standardschriften auch Namen wie "Şahin" oder
+# "Łukasz" ab. Ohne installierte Schrift (Entwicklung) reicht der Standard.
+SCHRIFTORDNER = Path('/usr/share/fonts/truetype/dejavu')
+SCHRIFT, SCHRIFT_FETT, SCHRIFT_FEST = 'Helvetica', 'Helvetica-Bold', 'Courier-Bold'
+
+
+def _schriften_laden():
+    global SCHRIFT, SCHRIFT_FETT, SCHRIFT_FEST
+    dateien = {'DejaVu': 'DejaVuSans.ttf', 'DejaVu-Bold': 'DejaVuSans-Bold.ttf',
+               'DejaVu-Mono': 'DejaVuSansMono-Bold.ttf'}
+    if not all((SCHRIFTORDNER / datei).is_file() for datei in dateien.values()):
+        return
+    for name, datei in dateien.items():
+        pdfmetrics.registerFont(TTFont(name, str(SCHRIFTORDNER / datei)))
+    # Damit <b> in Absaetzen die fette Variante findet
+    pdfmetrics.registerFontFamily('DejaVu', normal='DejaVu', bold='DejaVu-Bold',
+                                  italic='DejaVu', boldItalic='DejaVu-Bold')
+    SCHRIFT, SCHRIFT_FETT, SCHRIFT_FEST = 'DejaVu', 'DejaVu-Bold', 'DejaVu-Mono'
+
+
+_schriften_laden()
+
+# Ein Textblock muss immer auf eine Seite passen, sonst bricht ReportLab ab
+MAX_BLOCK_ZEICHEN = 1200
+MAX_BLOCK_ZEILEN = 25
+# Etwas weniger als die nutzbare Seitenhoehe abzueglich Kopf der Meldung
+MAX_BLOCK_HOEHE = SEITE[1] - RAND_OBEN - RAND_UNTEN - 3 * cm
+
+
+def _textbloecke(text):
+    """Teilt lange Texte in Bloecke, zwischen denen die Seite umbrechen darf."""
+    bloecke, zeilen, laenge = [], [], 0
+    for zeile in str(text or "").split("\n"):
+        while True:
+            teil, zeile = zeile[:MAX_BLOCK_ZEICHEN], zeile[MAX_BLOCK_ZEICHEN:]
+            if zeile and " " in teil:
+                # Moeglichst an einer Wortgrenze trennen
+                teil, _, rest = teil.rpartition(" ")
+                zeile = rest + zeile
+            if zeilen and (laenge + len(teil) > MAX_BLOCK_ZEICHEN or len(zeilen) >= MAX_BLOCK_ZEILEN):
+                bloecke.append("\n".join(zeilen))
+                zeilen, laenge = [], 0
+            zeilen.append(teil)
+            laenge += len(teil)
+            if not zeile:
+                break
+    bloecke.append("\n".join(zeilen))
+    return bloecke
+
+
+def _passende_absaetze(text, stil, breite):
+    """Absaetze, die sicher auf eine Seite passen.
+
+    Die Zeichenzahl allein genuegt nicht: sehr breite Woerter fuellen auch mit
+    wenigen Zeichen je eine ganze Zeile.
+    """
+    absatz = _p(text, stil)
+    if absatz.wrap(breite, SEITE[1])[1] <= MAX_BLOCK_HOEHE or len(text) < 2:
+        return [absatz]
+    mitte = len(text) // 2
+    trennung = max(text.rfind(" ", 1, mitte), text.rfind("\n", 1, mitte))
+    if trennung > 0:
+        return (_passende_absaetze(text[:trennung], stil, breite)
+                + _passende_absaetze(text[trennung + 1:], stil, breite))
+    return _passende_absaetze(text[:mitte], stil, breite) + _passende_absaetze(text[mitte:], stil, breite)
+
+
 def _styles():
     basis = getSampleStyleSheet()
     s = {}
     s['normal'] = ParagraphStyle(
-        'EdNormal', parent=basis['Normal'], fontName='Helvetica', fontSize=10,
+        'EdNormal', parent=basis['Normal'], fontName=SCHRIFT, fontSize=10,
         leading=14, textColor=FARBE_TEXT,
     )
     s['h1'] = ParagraphStyle(
-        'EdH1', parent=s['normal'], fontName='Helvetica-Bold', fontSize=18,
+        'EdH1', parent=s['normal'], fontName=SCHRIFT_FETT, fontSize=18,
         leading=22, spaceAfter=4, textColor=colors.black,
     )
     s['h2'] = ParagraphStyle(
-        'EdH2', parent=s['normal'], fontName='Helvetica-Bold', fontSize=14,
+        'EdH2', parent=s['normal'], fontName=SCHRIFT_FETT, fontSize=14,
         leading=18, textColor=colors.black,
     )
     s['h3'] = ParagraphStyle(
-        'EdH3', parent=s['normal'], fontName='Helvetica-Bold', fontSize=12,
+        'EdH3', parent=s['normal'], fontName=SCHRIFT_FETT, fontSize=12,
         leading=15, spaceBefore=8, spaceAfter=4, textColor=colors.black,
     )
     s['label'] = ParagraphStyle(
-        'EdLabel', parent=s['normal'], fontName='Helvetica-Bold', fontSize=8,
+        'EdLabel', parent=s['normal'], fontName=SCHRIFT_FETT, fontSize=8,
         leading=10, textColor=FARBE_LABEL,
     )
     s['wert'] = ParagraphStyle(
         'EdWert', parent=s['normal'], fontSize=10, leading=13,
     )
     s['th'] = ParagraphStyle(
-        'EdTh', parent=s['normal'], fontName='Helvetica-Bold', fontSize=9,
+        'EdTh', parent=s['normal'], fontName=SCHRIFT_FETT, fontSize=9,
         leading=12, textColor=colors.white,
     )
     s['td'] = ParagraphStyle(
@@ -88,7 +161,7 @@ def _styles():
         'EdMeldung', parent=s['normal'], fontSize=9.5, leading=13,
     )
     s['meldung_wichtig'] = ParagraphStyle(
-        'EdMeldungWichtig', parent=s['meldung'], fontName='Helvetica-Bold',
+        'EdMeldungWichtig', parent=s['meldung'], fontName=SCHRIFT_FETT,
         textColor=FARBE_WICHTIG_BALKEN,
     )
     s['meldung_meta'] = ParagraphStyle(
@@ -96,11 +169,11 @@ def _styles():
         textColor=FARBE_LABEL,
     )
     s['zeit'] = ParagraphStyle(
-        'EdZeit', parent=s['normal'], fontName='Helvetica-Bold', fontSize=9,
+        'EdZeit', parent=s['normal'], fontName=SCHRIFT_FETT, fontSize=9,
         leading=12, textColor=colors.white,
     )
     s['staerke'] = ParagraphStyle(
-        'EdStaerke', parent=s['normal'], fontName='Courier-Bold', fontSize=10,
+        'EdStaerke', parent=s['normal'], fontName=SCHRIFT_FEST, fontSize=10,
         leading=13, alignment=TA_RIGHT,
     )
     s['footer'] = ParagraphStyle(
@@ -114,9 +187,9 @@ def _lokal(dt, fmt='%d.%m.%Y %H:%M'):
     """Formatiert ein (ggf. aware) datetime in der konfigurierten Zeitzone."""
     if dt is None:
         return ""
-    if timezone.is_aware(dt):
-        dt = timezone.localtime(dt)
-    return dt.strftime(fmt)
+    if timezone.is_naive(dt):
+        return dt.strftime(fmt)
+    return timezone.localtime(dt).strftime(fmt) + (zeitzusatz(dt) if '%H' in fmt else "")
 
 
 def _p(text, style):
@@ -308,24 +381,30 @@ def _meldungsblock(meldung, s):
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
     ]))
 
-    inhalt = [kopf, _p(meldung.Inhalt,
-                       s['meldung_wichtig'] if wichtig else s['meldung'])]
+    stil = s['meldung_wichtig'] if wichtig else s['meldung']
+    erster, *weitere = [absatz for block in _textbloecke(meldung.Inhalt)
+                        for absatz in _passende_absaetze(block, stil, INHALTSBREITE - 16)]
+    # Jeder Block ist eine eigene Tabellenzeile; nur zwischen Zeilen kann eine
+    # Tabelle auf die naechste Seite umbrechen
+    zeilen = [[[kopf, erster]]] + [[absatz] for absatz in weitere]
 
-    block = Table([[inhalt]], colWidths=[INHALTSBREITE])
+    block = Table(zeilen, colWidths=[INHALTSBREITE])
     block.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, -1), hintergrund),
         ('LINEBEFORE', (0, 0), (0, -1), 3, balken),
         ('LEFTPADDING', (0, 0), (-1, -1), 8),
         ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-        ('TOPPADDING', (0, 0), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+        ('TOPPADDING', (0, 0), (-1, -1), 0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+        ('TOPPADDING', (0, 0), (-1, 0), 6),
+        ('BOTTOMPADDING', (0, -1), (-1, -1), 6),
     ]))
     return block
 
 
 def _seiten_dekoration(canvas, doc, fusstext):
     canvas.saveState()
-    canvas.setFont('Helvetica', 8)
+    canvas.setFont(SCHRIFT, 8)
     canvas.setFillColor(FARBE_FOOTER)
     canvas.setStrokeColor(FARBE_RAHMEN)
     y = RAND_UNTEN - 0.7 * cm
@@ -370,14 +449,14 @@ def build_einsatz_pdf(context):
     externe = list(context.get('externe_zuege') or [])
     if fahrzeuge or externe:
         story.append(Spacer(1, 14))
-        story.append(_abschnittstitel("Eingesetzte Fahrzeuge und Staerkemeldungen", s))
+        story.append(_abschnittstitel("Eingesetzte Fahrzeuge und Stärkemeldungen", s))
         story.append(Spacer(1, 8))
 
         gesamt = (f"{context['fahrzeug_gesamt_zugfuehrer']}/"
                   f"{context['fahrzeug_gesamt_gruppenfuehrer']}/"
                   f"{context['fahrzeug_gesamt_mannschaft']} "
                   f"({context['fahrzeug_gesamt_agt']} AGT)")
-        summe = Table([[_p("Gesamtstaerke", s['h3']), _p(gesamt, s['staerke'])]],
+        summe = Table([[_p("Gesamtstärke", s['h3']), _p(gesamt, s['staerke'])]],
                       colWidths=[INHALTSBREITE * 0.5 - 10, INHALTSBREITE * 0.5 - 10])
         summe.setStyle(TableStyle([
             ('LEFTPADDING', (0, 0), (-1, -1), 0),
@@ -396,7 +475,9 @@ def build_einsatz_pdf(context):
             story.append(_fahrzeugzeile(text, s, farbe))
             story.append(Spacer(1, 3))
         for z in externe:
-            text = (f"<b>{escape(str(z.Name))} (extern)</b> | Besatzung: "
+            # Der Zusatz kann schon mit eingegeben worden sein
+            name = re.sub(r"\s*\(extern\)\s*$", "", str(z.Name), flags=re.IGNORECASE)
+            text = (f"<b>{escape(name)} (extern)</b> | Besatzung: "
                     f"{z.Zugfuehrer}/{z.Gruppenfuehrer}/{z.Mannschaft} | AGT: {z.Atemschutz}")
             story.append(_fahrzeugzeile(text, s, colors.HexColor("#dddddd")))
             story.append(Spacer(1, 3))
@@ -409,7 +490,9 @@ def build_einsatz_pdf(context):
         story.append(Spacer(1, 8))
         # alle_Meldungen kommt absteigend sortiert -> chronologisch ausgeben
         for m in reversed(meldungen):
-            story.append(KeepTogether(_meldungsblock(m, s)))
+            block = _meldungsblock(m, s)
+            # Kurze Meldungen nicht zerreissen, lange duerfen umbrechen
+            story.append(KeepTogether(block) if len(block._cellvalues) == 1 else block)
             story.append(Spacer(1, 6))
 
     fusstext = ("Einsatzdokumentation - Generiert: "

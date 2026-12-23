@@ -1,0 +1,10 @@
+{# Ortsauswahl mit Freitextfeld; das Feld wird von basis.js nur bei Ort "Freitext" (PLZ 0) eingeblendet #}
+<select name="Ort" aria-label="Ort" data-ortauswahl required>
+	<option value="" disabled {% if not eingaben.Ort %}selected{% endif %}>Ort</option>
+	{% for Ort in alle_Orte %}
+		{% with plz=Ort.PLZ|stringformat:"d" %}
+		<option value="{{ plz }}"{% if eingaben.Ort == plz %} selected{% endif %}>{{ Ort.Langname }}</option>
+		{% endwith %}
+	{% endfor %}
+</select>
+<input name="Freitext" aria-label="Ort als Freitext" placeholder="Freitext Ort" maxlength="200" value="{{ eingaben.Freitext|default:"" }}" hidden>

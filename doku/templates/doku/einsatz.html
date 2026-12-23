@@ -1,32 +1,15 @@
 {% extends "doku/base_generic.html" %}
 {% load static %}
-{% load statik %}
+
+{% block title %}{% include "doku/_titel.html" %}{% endblock %}
+{% block scripts %}<script type="module" src="{% static 'doku/einsatz-live.js' %}"></script>{% endblock %}
+{% block status %}{% include "doku/_status.html" %}{% endblock %}
 
 {% block content %}
-{% if einsatz %}
-	<script>
-		document.title = `Einsatzdokumentation - #{% if einsatz.extNummer %}
-		{{ einsatz.extNummer }}{% else %}{{einsatz.Nummer}}{% endif %} {{ einsatz.Stichwort.Kurzname }}
-		{% if einsatz.OrtFrei %}{{ einsatz.OrtFrei }}{% else %}{{ einsatz.Ort.Langname }}{% endif %}`;
-		{% if auto_pdf_export %}
-			window.addEventListener('load', function () {
-				const iframe = document.createElement('iframe');
-				iframe.style.display = 'none';
-				iframe.src = "{% url 'doku:einsatzPDFExport' einsatz.Nummer %}";
-				document.body.appendChild(iframe);
-				if (window.history && window.history.replaceState) {
-					window.history.replaceState({}, document.title, "{% url 'doku:einsatz' einsatz.Nummer %}");
-				}
-			});
-		{% endif %}
-	</script>
+	{% if auto_pdf_export and autor %}
+		<a id="auto-pdf" hidden download href="{% url 'doku:einsatzPDFExport' einsatz.Nummer %}">PDF</a>
+	{% endif %}
 	{% include "doku/links.html" %}
-	
 	{% include "doku/mitte.html" %}
-	
 	{% include "doku/rechts.html" %}
-{% else %}
-	<h2>Kein Einsatz mit dieser Nummer vorhanden!</h2>
-{% endif %}
-	<script type="text/javascript" src="{% static_v 'doku/einsatz.js' %}"></script>
 {% endblock %}

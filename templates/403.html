@@ -1,0 +1,9 @@
+{% extends "doku/base_generic.html" %}
+{% block title %}Kein Zugriff{% endblock %}
+{% block content %}
+<div class="Modul Login">
+	<h2>Kein Zugriff</h2>
+	<p>Diese Aktion ist nicht erlaubt. Entweder fehlt die Anmeldung oder der Einsatz ist bereits beendet.</p>
+	<p><a class="Knopf" href="{% url 'doku:index' %}">Zur Einsatzübersicht</a></p>
+</div>
+{% endblock %}

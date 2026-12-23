@@ -1,0 +1,59 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  django:
+    name: Django (${{ matrix.db }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [SQLite, POSTGRES]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: doku
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: doku
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U doku -h 127.0.0.1"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DJANGO_SECRET: nur-fuer-die-tests
+      DB_TYPE: ${{ matrix.db }}
+      DB_HOST: 127.0.0.1
+      DB_NAME: doku
+      DB_USER: doku
+      DB_PASSWORD: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      # Die Browsertests laufen nur mit PostgreSQL
+      - if: matrix.db == 'POSTGRES'
+        run: playwright install --with-deps chromium
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test --parallel
+
+  docker:
+    name: Docker-Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build . --file dockerfile --tag einsatzdoku:ci

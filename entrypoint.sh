@@ -3,10 +3,8 @@ set -euo pipefail
 
 cd /app
 
-if [[ ! -x /app/venv/bin/python || ! -x /app/venv/bin/daphne ]]; then
-	echo "Virtual environment is missing required executables in /app/venv/bin" >&2
-	exit 1
-fi
-
-/app/venv/bin/python manage.py migrate --noinput
-exec /app/venv/bin/daphne einsatzdoku.asgi:application -b 0.0.0.0 -p 8000
+python manage.py migrate --noinput
+# Bricht ein Browser ab, beendet daphne die Anfrage sonst nach 10 Sekunden. Haengt
+# sie dann noch an der Datenbank, kommt deren Verbindung nie in den Pool zurueck,
+# und nach 20 solchen Anfragen antwortet die Anwendung nicht mehr.
+exec daphne --application-close-timeout 3600 einsatzdoku.asgi:application -b 0.0.0.0 -p 8000

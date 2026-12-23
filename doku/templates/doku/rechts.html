@@ -1,70 +1,88 @@
 <div class="Modul rechtesModul">
+	<details class="Abschnitt do-not-print" open>
+		<summary><h2>Sonstiges</h2></summary>
+		<div class="Toolbox">
+			<a href="{% url 'doku:oel' einsatz.Nummer %}">ÖEL</a>
+			{% if einstellungen.Lagekarten %}
+				<a target="_blank" rel="noopener" href="https://www.lagekarte.info/de/?center=52.491505,10.730803">Lagekarten</a>
+			{% endif %}
+			<a target="_blank" rel="noopener" href="{{ einstellungen.Hydranten }}">Hydranten</a>
+			<a target="_blank" rel="noopener" href="https://www.dgg.bam.de/quickinfo/de/">Gefahrgut</a>
+		</div>
+	</details>
 
-    <h2 class="do-not-print">Sonstiges</h2>
-    <div class="minimize-button active">-</div>
-    <div class="minimize-this do-not-print">
-        <div class="spacer"></div>
-        <div class="Toolbox">
-            {% if einstellungen.Lagekarten %}
-                <a target="_blank" href="https://www.lagekarte.info/de/?center=52.491505,10.730803">
-                    <button>Lagekarten</button>
-                </a>
-            {% endif %}
-            <a href="{% url 'doku:oel' einsatz.Nummer %}">
-                <button>ÖEL</button>
-            </a>
-            <a target="_blank" href="{{ einstellungen.Hydranten }}">
-                <button>Hydranten</button>
-            </a>
-            <a target="_blank" href="https://www.dgg.bam.de/quickinfo/de/">
-                <button>Gefahrgut</button>
-            </a>
-            <!--<a target="_blank" href=""><button>FeuerOn Infos</button></a>-->
-        </div>
-    </div>
+	<!-- Startzustand vom Server, danach live aktualisiert (aufgaben.js) -->
+	<details class="Abschnitt nur-mit-liste" open>
+		<summary><h2>Notizen und Aufgaben</h2></summary>
+		{% if bearbeitbar %}
+		<form name="neue_Aufgabe" class="js-live-form" data-titel="Notiz" action="{% url 'doku:neueAufgabe' einsatz.Nummer %}" method="post" autocomplete="off"
+			  data-unklar="Es ist unklar, ob die Notiz gespeichert wurde. Bitte erneut absenden, sie wird dadurch nicht doppelt eingetragen.">
+			{% csrf_token %}
+			<input type="hidden" name="Schluessel" value="">
+			<textarea name="Text" rows="1" data-erstes-feld data-enter-sendet aria-label="Neue Notiz oder Aufgabe" placeholder="Neue Notiz / Aufgabe"
+					  maxlength="{{ max_aufgabe }}" required></textarea>
+			<input type="submit" value="Hinzufügen">
+		</form>
+		{% endif %}
+		{% if autor %}
+		<ul id="Aufgabenliste" data-url="{% url 'doku:aufgabe' einsatz.Nummer 0 %}" data-maxlaenge="{{ max_aufgabe }}"{% if bearbeitbar %} data-bearbeitbar{% endif %}>
+			{% for a in alle_Aufgaben %}
+			<li class="Aufgabe{% if a.Erledigt %} erledigt{% endif %}">
+				<input type="checkbox" aria-label="Erledigt: {{ a.Text }}" disabled{% if a.Erledigt %} checked{% endif %}>
+				<span class="Aufgabe-text">{{ a.Text }}</span>
+				<small class="Aufgabe-info">{% firstof a.Autor.get_full_name a.Autor.get_username %}</small>
+			</li>
+			{% endfor %}
+		</ul>
+		<p id="Aufgaben-leer" class="Hinweis do-not-print"{% if alle_Aufgaben %} hidden{% endif %}>Noch keine Notizen.</p>
+		{% else %}
+		<p class="Hinweis do-not-print">Notizen sind nur nach Anmeldung sichtbar.</p>
+		{% endif %}
+	</details>
 
-    <!-- Stärkemeldungen -->
-    {% if einstellungen.Fahrzeuge %}
-        <h2 {% if not eingesetzte_Fahrzeuge %}class="do-not-print" {% endif %}>Fahrzeuge und Stärken</h2>
-        <div class="minimize-button active">-</div>
-        <div class="minimize-this" style="display:block;">
-            <div class="spacer"></div>
-            {% if autor and not einsatz.Ende %}
-                {% if alle_Fahrzeuge %}
-                    <form name="neues_Fahrzeug"
-                          class="js-live-form"
-                          action="{% url 'doku:neuesFahrzeug' einsatz.Nummer %}"
-                          method="post"
-                          autocomplete="off">
-                        {% csrf_token %}
-                        <input hidden class="do-not-show" autocomplete="false">
-                        <select name="Name">
-                            {% for Fahrzeug in alle_Fahrzeuge %}
-                                <option value="{{ Fahrzeug.Funkname }}">{{ Fahrzeug }}</option>
-                            {% endfor %}
-                        </select>
-                        <input name="Besatzung" placeholder="0/0/0" maxlength="5" size="5" required/>
-                        <input name="Atemschutz" placeholder="AGT" type="number" size="5" min="0" max="9">
-                        <input type="submit" value="Hinzufügen / Ändern">
-                    </form>
-                {% endif %}
-            {% endif %}
-            <!-- Stärken und Fahrzeuge werden live gerendert (einsatz-live.js) -->
-            <ul id="Fahrzeugliste"></ul>
-            {% if autor and not einsatz.Ende %}
-            <form name="neuer_Zug"
-                  class="js-live-form"
-                  action="{% url 'doku:neuerZug' einsatz.Nummer %}"
-                  method="post"
-                  autocomplete="off">
-                {% csrf_token %}
-                <input hidden class="do-not-show" autocomplete="false">
-                <input name="Name" placeholder="Zug / externes Fahrzeug" maxlength="50" required/>
-                <input name="Besatzung" placeholder="0/0/0" required/>
-                <input name="Atemschutz" placeholder="AGT" type="number" size="5" min="0">
-                <input type="submit" value="Hinzufügen / Ändern">
-            </form>
-            {% endif %}
-        </div>
-    {% endif %}
+	<!-- Stärkemeldungen -->
+	{% if einstellungen.Fahrzeuge %}
+	<details class="Abschnitt nur-mit-liste" open>
+		<summary><h2>Fahrzeuge und Stärken</h2></summary>
+		{% if bearbeitbar and alle_Fahrzeuge %}
+		<form name="neues_Fahrzeug" class="js-live-form" data-titel="Fahrzeug" data-ziel="Name" data-stand="{{ stand_fahrzeuge }}" action="{% url 'doku:neuesFahrzeug' einsatz.Nummer %}" method="post" autocomplete="off"
+			  data-unklar="Es ist unklar, ob das Fahrzeug gespeichert wurde. Bitte erneut absenden, es wird dadurch nicht doppelt gezählt.">
+			{% csrf_token %}
+			<select name="Name" aria-label="Fahrzeug" required>
+				<option value="" disabled selected>Fahrzeug</option>
+				{% for Fahrzeug in alle_Fahrzeuge %}
+					<option value="{{ Fahrzeug.Funkname }}">{{ Fahrzeug }}</option>
+				{% endfor %}
+			</select>
+			<input name="Besatzung" data-besatzung aria-label="Stärke: Zugführer, Gruppenführer, Mannschaft" placeholder="0/0/0"
+				   inputmode="numeric" pattern="[0-9]/[0-9]/[0-9]" maxlength="11" title="Drei Ziffern von 0 bis 9: Zugführer/Gruppenführer/Mannschaft, z.B. 0/1/8" required>
+			<input name="Atemschutz" aria-label="Atemschutzgeräteträger" placeholder="AGT" data-zusatz="AGT"
+				   inputmode="numeric" pattern="[0-9]" maxlength="4" title="Eine Ziffer von 0 bis 9" required>
+			<input type="submit" value="Hinzufügen / Ändern">
+		</form>
+		{% endif %}
+		<!-- Stärken werden live gerendert, Fahrzeuge kommen im Startzustand vom Server (einsatz-live.js) -->
+		<ul id="Staerkeliste"></ul>
+		<ul id="Fahrzeugliste">
+			{% for f in eingesetzte_Fahrzeuge %}
+			<li class="Fahrzeug" style="background-color: {{ f.Name.Zug.Farbe }}">
+				<span>{{ f.Name.Funkname }} - Stärke: {{ f.Zugfuehrer }}/{{ f.Gruppenfuehrer }}/{{ f.Mannschaft }} ({{ f.Atemschutz }} AGT)</span>
+				<small>{{ f.Name.Typ }} - {{ f.Name.Ort.Langname }}</small>
+			</li>
+			{% endfor %}
+		</ul>
+		{% if bearbeitbar %}
+		<form name="neuer_Zug" class="js-live-form" data-titel="Zug / externes Fahrzeug" data-ziel="Name" data-stand="{{ stand_zuege }}" action="{% url 'doku:neuerZug' einsatz.Nummer %}" method="post" autocomplete="off"
+			  data-unklar="Es ist unklar, ob der Zug gespeichert wurde. Bitte erneut absenden, er wird dadurch nicht doppelt gezählt.">
+			{% csrf_token %}
+			<input name="Name" aria-label="Zug oder externes Fahrzeug" placeholder="Zug / externes Fahrzeug" maxlength="50" required>
+			<input name="Besatzung" aria-label="Stärke: Zugführer, Gruppenführer, Mannschaft" placeholder="0/0/0"
+				   pattern="[0-9]{1,3}/[0-9]{1,3}/[0-9]{1,3}" maxlength="11" title="Zugführer/Gruppenführer/Mannschaft, z.B. 1/3/18" required>
+			<input name="Atemschutz" aria-label="Atemschutzgeräteträger" placeholder="AGT" data-zusatz="AGT"
+				   inputmode="numeric" pattern="[0-9]{1,3}" maxlength="4" title="Eine Zahl von 0 bis 999" required>
+			<input type="submit" value="Hinzufügen / Ändern">
+		</form>
+		{% endif %}
+	</details>
+	{% endif %}
 </div>

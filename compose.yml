@@ -1,55 +1,88 @@
-version: '3.1'
-
+# Geheimnisse und Einstellungen stehen in der Datei .env (Vorlage: .env.example)
 services:
   reverse-proxy:
-    image: traefik:latest
-    #command: --api.insecure=true --providers.docker
-    command: --providers.docker
+    # Die einzige Route steht unten bei "configs". Traefik braucht dadurch
+    # keinen Zugriff auf Docker und damit auch nicht auf den Server.
+    image: traefik:v3
+    command:
+      - --providers.file.filename=/etc/traefik/routen.yml
+      - --entrypoints.web.address=:80
+      # HTTPS mit Let's Encrypt: Zeilen einkommentieren, siehe README
+      #- --entrypoints.web.http.redirections.entrypoint.to=websecure
+      #- --entrypoints.websecure.address=:443
+      #- --certificatesresolvers.le.acme.tlschallenge=true
+      #- --certificatesresolvers.le.acme.email=${ACME_EMAIL}
+      #- --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
     ports:
       - "80:80"
-      # - "443:443"
-      # The Web UI (enabled by --api.insecure=true)
-      #- "81:8080"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      #- "443:443"
+    configs:
+      - source: routen
+        target: /etc/traefik/routen.yml
+    #volumes:
+      #- letsencrypt:/letsencrypt
+    restart: unless-stopped
+
   doku:
-    #image: ghcr.io/its-marvin/einsatzdoku:1.0.2
+    image: ghcr.io/its-marvin/einsatzdoku:${EINSATZDOKU_VERSION:-1.2.0}
     build: .
-    labels:
-      - "traefik.http.routers.einsatzdoku.priority=1"
-      - "traefik.http.routers.einsatzdoku.rule=HostRegexp(`{any:.+}`)"
     environment:
+      TZ: Europe/Berlin
       DB_TYPE: POSTGRES
       DB_HOST: db
       DB_NAME: doku
       DB_USER: doku
-      DB_PASSWORD: 'CHANGEME'
-      DJANGO_SECRET: 'CHANGEME'
+      DB_PASSWORD: ${DB_PASSWORD:?Bitte DB_PASSWORD in der Datei .env setzen (siehe .env.example)}
+      DJANGO_SECRET: ${DJANGO_SECRET:?Bitte DJANGO_SECRET in der Datei .env setzen (siehe .env.example)}
       DJANGO_DEBUG: 'False'
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-*}
+      DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-}
+      DJANGO_BEHIND_TLS_PROXY: ${DJANGO_BEHIND_TLS_PROXY:-False}
+      DJANGO_BEHIND_PROXY: 'True'
     restart: unless-stopped
-    volumes:
-      - /etc/timezone:/etc/timezone:ro
-      - /etc/localtime:/etc/localtime:ro
     depends_on:
-     - db
-  static:
-    image: ghcr.io/its-marvin/einsatzdoku-static:1.0.2
-    labels:
-      - "traefik.http.routers.einsatzdoku-static.priority=2"
-      - "traefik.http.routers.einsatzdoku-static.rule=PathPrefix(`/static`)"
-      - "traefik.http.routers.einsatzdoku-static.middlewares=einsatzdoku-static"
-      - "traefik.http.middlewares.einsatzdoku-static.stripprefix.prefixes=/static"
-      - "traefik.http.middlewares.einsatzdoku-static.stripprefix.forceSlash=true"
-    restart: unless-stopped
+      db:
+        condition: service_healthy
+
   db:
-    image: postgres:latest
+    # Feste Hauptversion: PostgreSQL startet nicht mit Daten einer anderen
+    # Hauptversion, und Images vor 18 legen ihre Daten nicht im Volume elwdb ab.
+    # Umstieg nur mit Backup und Wiederherstellung (siehe README).
+    image: postgres:18
     restart: unless-stopped
     environment:
       POSTGRES_USER: doku
-      POSTGRES_PASSWORD: CHANGEME
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Bitte DB_PASSWORD in der Datei .env setzen (siehe .env.example)}
       POSTGRES_DB: doku
+    healthcheck:
+      # -h 127.0.0.1: erst bereit, wenn die Ersteinrichtung abgeschlossen ist
+      test: ["CMD-SHELL", "pg_isready -U doku -d doku -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
     volumes:
       - elwdb:/var/lib/postgresql
 
 volumes:
   elwdb:
+  #letsencrypt:
+
+configs:
+  routen:
+    content: |
+      http:
+        routers:
+          einsatzdoku:
+            rule: PathPrefix(`/`)
+            entryPoints: [web]
+            service: einsatzdoku
+            # HTTPS: die Zeilen rule und entryPoints oben durch die folgenden
+            # ersetzen, dann: docker compose up -d --force-recreate reverse-proxy
+            #rule: Host(`elw.example.de`)
+            #entryPoints: [websecure]
+            #tls: {certResolver: le}
+        services:
+          einsatzdoku:
+            loadBalancer:
+              servers:
+                - url: http://doku:8000
