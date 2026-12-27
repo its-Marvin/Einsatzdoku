@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.15-slim
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="Einsatzdoku" \
       org.opencontainers.image.authors="marvin@todtenhofer.de" \
